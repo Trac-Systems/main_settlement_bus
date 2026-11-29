@@ -7,6 +7,10 @@ node_modules/
 # Local store directories (application-specific)
 stores/
 stores_/
+store/
+admin/
+w*/
+
 
 admin/
 w*/

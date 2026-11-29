@@ -96,7 +96,7 @@
     "@metamask/utils@11": {
       "uuid": "11.1.1"
     },
-    "glob@>=9 <14.0.2": "14.0.6",
+    "glob": "14.0.6",
     "minimatch@10 || 11": "11.0.9"
   },
   "publishConfig": {
