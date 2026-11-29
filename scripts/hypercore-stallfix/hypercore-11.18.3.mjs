@@ -84,26 +84,156 @@ const wireSyncBackpressure = [
     ]
 ]
 
+// Positive wireRange prefixes from the same fork describe cumulative availability.
+// Coalesce them before Protomux allocates frames, and preserve order around other availability messages.
+const wireRangeBackpressure = [
+    [
+        String.raw`    this.needsSync = false
+    this.syncsProcessing = 0
+`,
+        String.raw`    this.needsSync = false
+    this._pendingRange = null
+    this.syncsProcessing = 0
+`
+    ],
+    [
+        String.raw`    this.wireRange.send({
+      drop,
+      start,
+      length
+    })
+    incrementTx(this.stats.wireRange, this.replicator.stats.wireRange)
+  }
+`,
+        String.raw`    this._announceRange(start, length, drop)
+  }
+
+  _announceRange(start, length, drop) {
+    const prefix = start === 0 && drop === false
+    const fork = this.core.state.fork
+    const pending = this._pendingRange
+
+    if (pending) {
+      if (prefix && pending.fork === fork) {
+        pending.length = Math.max(pending.length, length)
+        if (this.protomux.drained) this._flushPendingRange()
+        return
+      }
+
+      this._flushPendingRange()
+    }
+
+    if (prefix && !this.protomux.drained) {
+      this._pendingRange = { fork, length }
+      return
+    }
+
+    this._sendRange(start, length, drop)
+  }
+
+  _flushPendingRange() {
+    const pending = this._pendingRange
+    if (!pending) return
+    this._pendingRange = null
+    if (!this.removed && !this.channel.closed) this._sendRange(0, pending.length, false)
+  }
+
+  _sendRange(start, length, drop) {
+    this.wireRange.send({ drop, start, length })
+    incrementTx(this.stats.wireRange, this.replicator.stats.wireRange)
+  }
+`
+    ],
+    [
+        String.raw`    if (this.core.state.fork !== this.remoteFork) {
+      this.canUpgrade = false
+    }
+
+    this.needsSync = false
+`,
+        String.raw`    if (this._pendingRange && this._pendingRange.fork !== this.core.state.fork) {
+      // A sync on a new fork must follow the previous fork's availability announcement.
+      this._flushPendingRange()
+      if (!initial && !this.protomux.drained) {
+        this.needsSync = true
+        return
+      }
+    }
+
+    if (this.core.state.fork !== this.remoteFork) {
+      this.canUpgrade = false
+    }
+
+    this.needsSync = false
+`
+    ],
+    [
+        String.raw`    this.needsSync = false
+    this.remoteRequests.clear() // cancel all
+`,
+        String.raw`    this.needsSync = false
+    this._pendingRange = null
+    this.remoteRequests.clear() // cancel all
+`
+    ],
+    [
+        String.raw`    if (this.needsSync && this.remoteOpened) this.signalUpgrade()
+    return this._handleRequests()
+`,
+        String.raw`    if (this.needsSync && this.remoteOpened) this.signalUpgrade()
+    if (this.protomux.drained && this.remoteOpened) this._flushPendingRange()
+    return this._handleRequests()
+`
+    ],
+    [
+        String.raw`      peer.wireRange.send({
+        drop: false,
+        start: 0,
+        length: contig
+      })
+      incrementTx(peer.stats.wireRange, this.stats.wireRange)
+`,
+        String.raw`      peer._announceRange(0, contig, false)
+`
+    ],
+    [
+        String.raw`    for (const msg of this.core.bitfield.want(start, length)) {
+      peer.wireBitfield.send(msg)
+`,
+        String.raw`    for (const msg of this.core.bitfield.want(start, length)) {
+      // Bitfields can lower the receiver's contiguous length, so keep the wire order.
+      peer._flushPendingRange()
+      peer.wireBitfield.send(msg)
+`
+    ]
+]
+
 export default {
     version: '11.18.3',
     file: 'lib/replicator.js',
-    label: 'v2 + wireSync backpressure',
+    label: 'v2 + wireSync and wireRange backpressure',
     additionalPatches: [remoteBitfield],
     originalSha256: '2e7a2631a0d8e805861339bbc75e6f6de75565813cf201256105408c53c8ac93',
-    patchedSha256: '9dd24c49a48ce14c6804ed68f90e44a70163433247811ff1c7fccc55922e751c',
+    patchedSha256: 'e606c0ec4dd189df58b6804a891911cadb57ec0905c31d48fc2c563e802923d5',
     // Only these exact released files are eligible for an in-place upgrade.
     previousPatchedSha256: '79944caa33cc875d563f7eba8b820ffbd9323984d30e2fd6c58030804ded2f6c',
     upgradeEdits: [
         ['// OPENMAYHEM-STALLFIX v1 (hypercore 11.18.3).', '// OPENMAYHEM-STALLFIX v2 (hypercore 11.18.3).'],
         ["const STALLFIX = 'openmayhem-stallfix-v1'", "const STALLFIX = 'openmayhem-stallfix-v2'"],
         closedStreamGuard,
-        ...wireSyncBackpressure
+        ...wireSyncBackpressure,
+        ...wireRangeBackpressure
     ],
     additionalUpgrades: [
         {
             label: 'v2',
             sha256: '1ba2f169d20840d41333cc55e8fbb7da9bc5b4698d808739ad97acce0cbe0f1a',
-            edits: wireSyncBackpressure
+            edits: [...wireSyncBackpressure, ...wireRangeBackpressure]
+        },
+        {
+            label: 'v2 + wireSync backpressure',
+            sha256: '9dd24c49a48ce14c6804ed68f90e44a70163433247811ff1c7fccc55922e751c',
+            edits: wireRangeBackpressure
         }
     ],
     edits: [
@@ -511,6 +641,7 @@ function setDownloadingLater(repl, downloading, session) {
         ],
         // Upstream #911, in addition to the existing stall fixes.
         closedStreamGuard,
-        ...wireSyncBackpressure
+        ...wireSyncBackpressure,
+        ...wireRangeBackpressure
     ]
 }

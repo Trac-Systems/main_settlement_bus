@@ -7,6 +7,7 @@ async function runHypercoreStallfixTests() {
     await import('./closed-stream.test.js');
     await import('./remote-bitfield.test.js');
     await import('./wire-sync-backpressure.test.js');
+    await import('./wire-range-backpressure.test.js');
     // the install-script tests need Node (fs, child processes)
     if (typeof Bare === 'undefined') await import('./apply.test.js');
     test.resume();
