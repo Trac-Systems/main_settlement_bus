@@ -1,7 +1,7 @@
 {
   "name": "trac-msb",
   "main": "msb.mjs",
-  "version": "0.3.0-beta.5",
+  "version": "0.3.0-beta.6",
   "pear": {
     "name": "trac-msb",
     "type": "terminal"
