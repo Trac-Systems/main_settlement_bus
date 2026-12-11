@@ -3,33 +3,40 @@ const assert = require('node:assert/strict')
 const { once } = require('node:events')
 const DHT = require('hyperdht')
 const UDX = require('udx-native')
-const Socket = require('udx-native/lib/socket')
-let port = 59100
-// Public DHT `udx` injection keeps even ephemeral test sockets in the allocated range.
-class LocalSocket extends Socket {
-  bind(p, host) {
-    assert.equal(host, '127.0.0.1')
-    p = p || port++
-    assert.ok(p >= 59100 && p <= 59199)
-    return super.bind(p, host)
+const host = '127.0.0.1'
+const common = { host, nodes: [] }
+
+// bootstrapper() needs its port up front. Give it the same socket the OS assigned that port to.
+class BootstrapUDX extends UDX {
+  constructor() {
+    super()
+    this.bootstrapSocket = super.createSocket()
+    this.bootstrapSocket.bind(0, host)
+  }
+
+  createSocket(opts) {
+    if (!this.bootstrapSocket) return super.createSocket(opts)
+    const socket = this.bootstrapSocket
+    this.bootstrapSocket = null
+    return socket
   }
 }
-class LocalUDX extends UDX {
-  createSocket(opts) { return new LocalSocket(this, opts) }
-}
-const common = { host: '127.0.0.1', nodes: [], udx: new LocalUDX(), anyPort: false }
+
 const nodes = []
 const timeout = setTimeout(() => { console.error('REPRO TIMEOUT'); process.exit(2) }, 20000)
 ;(async () => {
-  const relay = DHT.bootstrapper(port++, '127.0.0.1', common)
+  const udx = new BootstrapUDX()
+  const relay = DHT.bootstrapper(udx.bootstrapSocket.address().port, host, { ...common, udx })
   nodes.push(relay)
   await relay.fullyBootstrapped()
-  const bootstrap = [{ host: '127.0.0.1', port: relay.address().port }]
+  const bootstrap = [{ host, port: relay.address().port }]
   for (let i = 0; i < 2; i++) {
-    const node = new DHT({ ...common, port: port++, bootstrap, ephemeral: true, firewalled: true })
+    // An empty port range lets the OS choose. HyperDHT treats numeric zero as its default port.
+    const node = new DHT({ ...common, port: [0, 0], bootstrap, ephemeral: true, firewalled: true })
     nodes.push(node)
     await node.fullyBootstrapped()
   }
+  for (const node of nodes) assert.equal(node.address().host, host)
   const [, serverNode, client] = nodes
   const server = serverNode.createServer({ shareLocalAddress: true }, socket => {
     socket.on('error', () => {})
