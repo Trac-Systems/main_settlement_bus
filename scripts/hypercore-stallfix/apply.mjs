@@ -10,6 +10,8 @@
 //   - answers NOT_AVAILABLE (max 16 per minute per peer, silent beyond) to a peer we paused, instead of silence.
 //   - backports upstream c24f37a (#911): never attach a stream that closed while the core was opening (v2).
 //   - backports upstream #874 on 11.18.3 to skip absent remote bitfield pages when clearing bits.
+//   - backports upstream #955/#956 on 11.18.3 so a relay announces and acknowledges updated lengths.
+//   - compares signed writer prefixes on 11.18.3 and retains both witnesses for a verified conflict.
 // No wire-format change: patched and unpatched nodes interoperate.
 //
 // What this script does: finds every Hypercore copy this package loads (its own resolution plus the copies that

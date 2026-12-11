@@ -3,6 +3,7 @@
 // Keep this file free of backticks and dollar-brace sequences inside the edit texts (String.raw templates).
 
 import remoteBitfield from './remote-bitfield-11.18.3.mjs'
+import verifiedConflict from './conflict-11.18.3.mjs'
 
 // Upstream c24f37a6 (#911): a close event that already fired cannot detach a later attachment.
 const closedStreamGuard = [
@@ -208,13 +209,93 @@ const wireRangeBackpressure = [
     ]
 ]
 
+// Upstream #955/#956: peers must announce their latest lengths even when canUpgrade stays the same.
+// Routine checks after receiving data also preserve a pending, backpressured wireSync.
+const relaySync = [
+    [
+        String.raw`    if (this._shouldUpdateCanUpgrade() === true) this._updateCanUpgradeAndSync()`,
+        String.raw`    if (this._shouldUpdateCanUpgrade() === true) this._updateCanUpgradeAndSync(false)`
+    ],
+    [
+        String.raw`  async _updateCanUpgradeAndSync() {
+    const { length, fork } = this.core.state
+
+    const remoteLength = this.remoteLength
+    const remoteFork = this.remoteFork
+    const canUpgrade = await this._canUpgrade(this.remoteLength, this.remoteFork)
+
+    if (
+      this.syncsProcessing > 0 ||
+      length !== this.core.state.length ||
+      fork !== this.core.state.fork
+    ) {
+      return
+    }
+    if (remoteLength !== this.remoteLength || remoteFork !== this.remoteFork) {
+      return
+    }
+    if (canUpgrade === this.canUpgrade) {
+      if (this.needsSync) this.sendSync()
+      return
+    }
+
+    this.canUpgrade = canUpgrade
+    if (canUpgrade) {
+      this.lastUpgradableLength = this.remoteLength
+      this.lastUpgradableFork = this.remoteFork
+    }
+
+    this.sendSync()
+  }
+`,
+        String.raw`  async _updateCanUpgradeAndSync(onlyIfChanged) {
+    const { length, fork } = this.core.state
+
+    const remoteLength = this.remoteLength
+    const remoteFork = this.remoteFork
+    const canUpgrade = await this._canUpgrade(this.remoteLength, this.remoteFork)
+
+    if (length !== this.core.state.length || fork !== this.core.state.fork) {
+      return
+    }
+    if (this.syncsProcessing > 0) {
+      this.needsSync = true // the in-flight onsync sends when it finishes
+      return
+    }
+    if (remoteLength !== this.remoteLength || remoteFork !== this.remoteFork) {
+      // if we are still longer, the onsync that changed it already signalled
+      if (fork === this.remoteFork && length > this.remoteLength) return
+      this.signalUpgrade() // remote changed while we checked, re-evaluate
+      return
+    }
+
+    if (canUpgrade !== this.canUpgrade) {
+      this.canUpgrade = canUpgrade
+      if (canUpgrade) {
+        this.lastUpgradableLength = this.remoteLength
+        this.lastUpgradableFork = this.remoteFork
+      }
+    } else if (onlyIfChanged === true && !this.needsSync) {
+      return
+    }
+
+    this.sendSync()
+  }
+`
+    ],
+    [
+        String.raw`      this._updateCanUpgradeAndSync()`,
+        String.raw`      this._updateCanUpgradeAndSync(true)`
+    ]
+]
+
 export default {
     version: '11.18.3',
     file: 'lib/replicator.js',
-    label: 'v2 + wireSync and wireRange backpressure',
-    additionalPatches: [remoteBitfield],
+    label: 'v2 + wireSync and wireRange backpressure + relay sync',
+    additionalPatches: [remoteBitfield, verifiedConflict],
     originalSha256: '2e7a2631a0d8e805861339bbc75e6f6de75565813cf201256105408c53c8ac93',
-    patchedSha256: 'e606c0ec4dd189df58b6804a891911cadb57ec0905c31d48fc2c563e802923d5',
+    patchedSha256: 'ad6b6d42625e98f13f91035d108c63c2400859410ba69361271452758c9a7365',
     // Only these exact released files are eligible for an in-place upgrade.
     previousPatchedSha256: '79944caa33cc875d563f7eba8b820ffbd9323984d30e2fd6c58030804ded2f6c',
     upgradeEdits: [
@@ -222,18 +303,24 @@ export default {
         ["const STALLFIX = 'openmayhem-stallfix-v1'", "const STALLFIX = 'openmayhem-stallfix-v2'"],
         closedStreamGuard,
         ...wireSyncBackpressure,
-        ...wireRangeBackpressure
+        ...wireRangeBackpressure,
+        ...relaySync
     ],
     additionalUpgrades: [
         {
             label: 'v2',
             sha256: '1ba2f169d20840d41333cc55e8fbb7da9bc5b4698d808739ad97acce0cbe0f1a',
-            edits: [...wireSyncBackpressure, ...wireRangeBackpressure]
+            edits: [...wireSyncBackpressure, ...wireRangeBackpressure, ...relaySync]
         },
         {
             label: 'v2 + wireSync backpressure',
             sha256: '9dd24c49a48ce14c6804ed68f90e44a70163433247811ff1c7fccc55922e751c',
-            edits: wireRangeBackpressure
+            edits: [...wireRangeBackpressure, ...relaySync]
+        },
+        {
+            label: 'v2 + wireSync and wireRange backpressure',
+            sha256: 'e606c0ec4dd189df58b6804a891911cadb57ec0905c31d48fc2c563e802923d5',
+            edits: relaySync
         }
     ],
     edits: [
@@ -642,6 +729,7 @@ function setDownloadingLater(repl, downloading, session) {
         // Upstream #911, in addition to the existing stall fixes.
         closedStreamGuard,
         ...wireSyncBackpressure,
-        ...wireRangeBackpressure
+        ...wireRangeBackpressure,
+        ...relaySync
     ]
 }

@@ -16,9 +16,10 @@ const sets = await loadPatchSets()
 
 // Pristine sources from the installed copies (patched or not).
 const bitfieldVersion = '11.18.3'
-const [bitfieldPatch] = sets.get(bitfieldVersion).additionalPatches
+const additionalPatches = sets.get(bitfieldVersion).additionalPatches
+const bitfieldPatch = additionalPatches.find(patch => patch.file === 'lib/remote-bitfield.js')
 const pristine = new Map()
-let pristineBitfield = null
+const pristineFiles = new Map()
 for (const copy of findHypercoreCopies(pkgRoot)) {
     const version = JSON.parse(fs.readFileSync(path.join(copy.dir, 'package.json'), 'utf8')).version
     const set = sets.get(version)
@@ -27,12 +28,13 @@ for (const copy of findHypercoreCopies(pkgRoot)) {
     const sha = sha256Hex(text)
     if (sha === set.originalSha256) pristine.set(version, text)
     else if (sha === set.patchedSha256) pristine.set(version, unapplyPatchSet(text, set))
-    if (version === bitfieldVersion) {
-        const bitfield = fs.readFileSync(path.join(copy.dir, bitfieldPatch.file), 'utf8')
-        pristineBitfield = sha256Hex(bitfield) === bitfieldPatch.patchedSha256 ? unapplyPatchSet(bitfield, bitfieldPatch) : bitfield
+    for (const patch of set.additionalPatches ?? []) {
+        const source = fs.readFileSync(path.join(copy.dir, patch.file), 'utf8')
+        pristineFiles.set(patch.file, sha256Hex(source) === patch.patchedSha256 ? unapplyPatchSet(source, patch) : source)
     }
 }
 const versions = [...pristine.keys()]
+const pristineBitfield = pristineFiles.get(bitfieldPatch.file)
 
 function tmpdir() {
     return fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'hc-stallfix-'))
@@ -47,7 +49,9 @@ function hypercoreAt(dir, version, text) {
     writePkg(dir, { name: 'hypercore', version })
     fs.mkdirSync(path.join(dir, 'lib'), { recursive: true })
     fs.writeFileSync(path.join(dir, 'lib', 'replicator.js'), text)
-    if (version === bitfieldVersion) fs.writeFileSync(path.join(dir, bitfieldPatch.file), pristineBitfield)
+    for (const patch of sets.get(version)?.additionalPatches ?? []) {
+        fs.writeFileSync(path.join(dir, patch.file), pristineFiles.get(patch.file))
+    }
 }
 
 function packageWithScript(dir, name) {
@@ -109,8 +113,8 @@ test('apply: hoisted + nested layout, both packages, idempotent, concurrent', as
         t.is(b.code, 0, 'trac-peer script ok, round ' + round)
     }
     t.is(replicatorSha(hoisted), sets.get(v18).patchedSha256, 'hoisted copy patched')
-    if (v18 === bitfieldVersion) {
-        t.is(sha256Hex(fs.readFileSync(path.join(hoisted, bitfieldPatch.file), 'utf8')), bitfieldPatch.patchedSha256, 'hoisted remote bitfield patched')
+    for (const patch of sets.get(v18).additionalPatches ?? []) {
+        t.is(sha256Hex(fs.readFileSync(path.join(hoisted, patch.file), 'utf8')), patch.patchedSha256, 'hoisted ' + patch.file + ' patched')
     }
     if (v8) t.is(replicatorSha(nested), sets.get(v8).patchedSha256, 'nested copy patched')
     t.absent(fs.readdirSync(path.join(hoisted, 'lib')).some((f) => f.includes('.stallfix-')), 'no temp files left')
@@ -205,7 +209,15 @@ test('apply: released revisions upgrade to the current patch', async (t) => {
     const msb = path.join(root, 'node_modules', 'trac-msb')
     const hc = path.join(root, 'node_modules', 'hypercore')
     packageWithScript(msb, 'trac-msb')
-    t.ok(getPatchUpgrades(sets.get(bitfieldVersion)).some(({ label }) => label === 'v2'), '11.18.3 supports upgrading from v2')
+    const supportedHashes = getPatchUpgrades(sets.get(bitfieldVersion)).map(revision => revision.sha256)
+    for (const [label, hash] of [
+        ['v1', '79944caa33cc875d563f7eba8b820ffbd9323984d30e2fd6c58030804ded2f6c'],
+        ['v2', '1ba2f169d20840d41333cc55e8fbb7da9bc5b4698d808739ad97acce0cbe0f1a'],
+        ['wireSync backpressure', '9dd24c49a48ce14c6804ed68f90e44a70163433247811ff1c7fccc55922e751c'],
+        ['wireSync and wireRange backpressure', 'e606c0ec4dd189df58b6804a891911cadb57ec0905c31d48fc2c563e802923d5'],
+    ]) {
+        t.ok(supportedHashes.includes(hash), '11.18.3 supports upgrading from ' + label)
+    }
     const inputs = versions.flatMap((v) => getPatchUpgrades(sets.get(v)).map((revision) => ({ v, revision })))
     for (const { v, revision } of inputs) {
         const set = sets.get(v)
