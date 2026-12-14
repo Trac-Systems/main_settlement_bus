@@ -2,7 +2,7 @@ import { setupStateNetwork } from '../../../../helpers/StateNetworkFactory.js';
 import {
     seedBootstrapIndexer,
     defaultOpenHyperbeeView,
-    deriveIndexerSequenceState,
+    deriveTxv,
     eventFlush
 } from '../../../../helpers/autobaseTestHelpers.js';
 import { applyStateMessageFactory } from '../../../../../src/messages/state/applyStateMessageFactory.js';
@@ -59,7 +59,7 @@ export async function initializeBalances(context, recipients) {
     const adminNode = context.adminBootstrap;
     if (!adminNode || !Array.isArray(recipients) || recipients.length === 0) return;
 
-    const txValidity = await deriveIndexerSequenceState(adminNode.base);
+    const txValidity = await deriveTxv(adminNode.base);
     for (const [recipientAddress, balanceBuffer] of recipients) {
         const payload = await applyStateMessageFactory(adminNode.wallet, config)
             .buildCompleteBalanceInitializationMessage(
@@ -79,7 +79,7 @@ export async function whitelistAddress(context, address) {
     const adminNode = context.adminBootstrap;
     if (!adminNode || !address) return;
 
-    const txValidity = await deriveIndexerSequenceState(adminNode.base);
+    const txValidity = await deriveTxv(adminNode.base);
     const payload = await applyStateMessageFactory(adminNode.wallet, config)
         .buildCompleteAppendWhitelistMessage(adminNode.wallet.address, address, txValidity);
     await adminNode.base.append(safeEncodeApplyOperation(payload));

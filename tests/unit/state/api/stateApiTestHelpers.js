@@ -34,6 +34,7 @@ export function createStateApi() {
     const state = new StateApi();
     state._base = base;
     state._config = { addressPrefix: 'trac', maxWritersForAdminIndexerConnection: 2 };
+    state._txvActivationEpoch = b4a.alloc(8);
     state._activeWriterCountCache = new Map();
     state._writeQueue = new PQueue({ concurrency: 1 });
     state.writingKey = base.local.key;

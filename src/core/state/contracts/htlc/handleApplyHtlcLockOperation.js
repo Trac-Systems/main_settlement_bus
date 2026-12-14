@@ -130,12 +130,7 @@ export const handleApplyHtlcLockOperation = baseState => class extends baseState
             return Status.FAILURE;
         }
 
-        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
-        if (indexersSequenceState === null) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Indexer sequence state is invalid.", node.from.key);
-            return Status.FAILURE;
-        }
-        if (!b4a.equals(op.hlo.txv, indexersSequenceState)) {
+        if (!await this._isTxvValidApply(op.hlo.txv, batch, base)) {
             this._safeLogApply(OperationType.HTLC_LOCK, "Transaction was not executed.", node.from.key);
             return Status.FAILURE;
         }

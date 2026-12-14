@@ -44,6 +44,7 @@ const configData = {
         host: 'localhost',
         port: 5000,
         networkId: TRAC_NETWORK_TESTNET_ID,
+        txvActivationEpoch: 0n,
         maxPeers: 64, // Connectivity constants
         maxParallel: 64, // Connectivity constants
         maxServerConnections: Infinity, // Connectivity constants
@@ -104,6 +105,7 @@ const configData = {
         host: 'localhost',
         port: 5000,
         networkId: TRAC_NETWORK_MAINNET_ID,
+        txvActivationEpoch: 0n,
         maxPeers: 64, // Connectivity constants
         maxParallel: 64, // Connectivity constants
         maxServerConnections: Infinity, // Connectivity constants
@@ -164,6 +166,7 @@ const configData = {
         host: 'localhost',
         port: 5000,
         networkId: TRAC_NETWORK_MAINNET_ID,
+        txvActivationEpoch: 0n,
         maxPeers: 64, // Connectivity constants
         maxParallel: 64, // Connectivity constants
         maxServerConnections: Infinity, // Connectivity constants

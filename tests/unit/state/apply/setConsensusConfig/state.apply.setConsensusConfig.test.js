@@ -261,10 +261,10 @@ for (const [label, strategy] of [
 }
 
 new IndexerSequenceStateInvalidScenario({
-    title: 'State.apply SET_CONSENSUS_CONFIG fails closed when indexer state is unavailable',
-    setupScenario: setupSetConsensusConfigScenario,
+    title: 'State.apply SET_CONSENSUS_CONFIG fails closed before genesis when indexer state is unavailable',
+    setupScenario: t => setupSetConsensusConfigScenario(t, { initializeGenesis: false }),
     buildValidPayload: buildSetConsensusConfigPayload,
-    assertStateUnchanged: assertRejectedLocally,
+    assertStateUnchanged: (t, context, payload) => assertConsensusConfigUninitialized(t, context.adminBootstrap.base, payload),
     expectedLogs: ['Indexer sequence state is invalid.']
 }).performScenario();
 
@@ -353,14 +353,19 @@ test('State.apply SET_CONSENSUS_CONFIG ignores an injected missing current point
     assertLog(t, logs, 'Initial consensus config has not been initialized yet');
 });
 
-test('State.apply SET_CONSENSUS_CONFIG applies an ignored pre-genesis update once after genesis', async t => {
+test('State.apply SET_CONSENSUS_CONFIG requires a fresh TXV after genesis and applies the new update once', async t => {
     const context = await setupSetConsensusConfigScenario(t, { initializeGenesis: false });
-    const payload = await buildSetConsensusConfigPayload(context);
+    const legacy = await buildSetConsensusConfigPayload(context);
 
-    await appendAndUpdate(context.adminBootstrap.base, payload);
-    await assertConsensusConfigUninitialized(t, context.adminBootstrap.base, payload);
+    await appendAndUpdate(context.adminBootstrap.base, legacy);
+    await assertConsensusConfigUninitialized(t, context.adminBootstrap.base, legacy);
 
     await initializeGenesisEpoch(context);
+    await appendAndUpdate(context.adminBootstrap.base, legacy);
+    await assertCurrentConfigId(t, context.adminBootstrap.base, 0);
+    await assertOperationRecorded(t, context.adminBootstrap.base, legacy, false);
+
+    const payload = await buildSetConsensusConfigPayload(context);
     await appendAndUpdate(context.adminBootstrap.base, payload);
 
     await assertCurrentConfigId(t, context.adminBootstrap.base, 1);

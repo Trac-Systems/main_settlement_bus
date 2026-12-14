@@ -15,6 +15,7 @@ import {config} from '../../../../helpers/config.js';
 import {applyWithEntryOverrides} from '../setGenesisEpoch/setGenesisEpochScenarioHelpers.js';
 import {
     appendHtlcLock,
+    htlcEpochEntries,
     buildHtlcLockPayload,
     decodeHtlcLockPayload,
     DEFAULT_PRINCIPAL,
@@ -29,8 +30,8 @@ async function buildRefundPayload(context, lockPayload, {
     validatorWallet = context.htlcLockScenario.validatorPeer.wallet,
     txValidity = null,
 } = {}) {
-    const lockId = decodeHtlcLockPayload(lockPayload).hlo.tx;
-    txValidity ??= await deriveIndexerSequenceState(context.htlcLockScenario.validatorPeer.base);
+    const {tx: lockId, re: refundEpoch} = decodeHtlcLockPayload(lockPayload).hlo;
+    txValidity ??= tracCryptoApi.hash.sha256(refundEpoch);
     const partial = await applyStateMessageFactory(wallet, config)
         .buildPartialHtlcRefundOperationMessage(wallet.address, txValidity, lockId);
     const complete = await applyStateMessageFactory(validatorWallet, config)
@@ -62,7 +63,7 @@ test('State.apply HTLC_REFUND lets a third party return all escrowed TNK to the 
     await applyWithEntryOverrides(
         context,
         refundPayload,
-        new Map([[EntryType.EPOCH_CURRENT, decodeHtlcLockPayload(lockPayload).hlo.re]])
+        htlcEpochEntries(decodeHtlcLockPayload(lockPayload).hlo.re)
     );
 
     const refundAmount = toBalance(DEFAULT_PRINCIPAL).add(toBalance(DEFAULT_SURCHARGE));
@@ -85,7 +86,7 @@ test('State.apply HTLC_REFUND pays only the refund recipient stored in escrow', 
     const refundPayload = await buildRefundPayload(context, lockPayload, {wallet: claimantPeer.wallet});
 
     await applyWithEntryOverrides(context, refundPayload,
-        new Map([[EntryType.EPOCH_CURRENT, decodeHtlcLockPayload(lockPayload).hlo.re]]));
+        htlcEpochEntries(decodeHtlcLockPayload(lockPayload).hlo.re));
 
     const refundAmount = toBalance(DEFAULT_PRINCIPAL).add(toBalance(DEFAULT_SURCHARGE));
     t.ok(b4a.equals((await readNodeEntry(validatorPeer.base, refundPeer.wallet.address)).balance,
@@ -109,7 +110,7 @@ test('State.apply HTLC_REFUND returns principal without a surcharge', async t =>
     const refundPayload = await buildRefundPayload(context, lockPayload);
 
     await applyWithEntryOverrides(context, refundPayload,
-        new Map([[EntryType.EPOCH_CURRENT, decodeHtlcLockPayload(lockPayload).hlo.re]]));
+        htlcEpochEntries(decodeHtlcLockPayload(lockPayload).hlo.re));
 
     t.ok(b4a.equals((await readNodeEntry(validatorPeer.base, makerPeer.wallet.address)).balance,
         toBalance(before.balance).add(toBalance(DEFAULT_PRINCIPAL)).value));
@@ -121,13 +122,13 @@ test('State.apply HTLC_REFUND cannot settle before the refund epoch', async t =>
     const {validatorPeer, makerPeer} = context.htlcLockScenario;
     const lockPayload = await buildHtlcLockPayload(context);
     await appendHtlcLock(context, lockPayload);
-    const refundPayload = await buildRefundPayload(context, lockPayload);
+    const refundPayload = await buildRefundPayload(context, lockPayload, {txValidity: tracCryptoApi.hash.sha256(uint64ToBuffer(9n))});
     const makerBefore = await readNodeEntry(validatorPeer.base, makerPeer.wallet.address);
 
     await applyWithEntryOverrides(
         context,
         refundPayload,
-        new Map([[EntryType.EPOCH_CURRENT, uint64ToBuffer(9n)]])
+        htlcEpochEntries(uint64ToBuffer(9n))
     );
 
     t.is((await readLockState(validatorPeer.base, lockPayload)).escrow.status, escrowEntryUtils.Status.PENDING);
@@ -147,7 +148,7 @@ test('State.apply HTLC_REFUND rejects an invalid submitter signature', async t =
     await applyWithEntryOverrides(
         context,
         invalidPayload,
-        new Map([[EntryType.EPOCH_CURRENT, decodeHtlcLockPayload(lockPayload).hlo.re]])
+        htlcEpochEntries(decodeHtlcLockPayload(lockPayload).hlo.re)
     );
 
     t.is((await readLockState(validatorPeer.base, lockPayload)).escrow.status, escrowEntryUtils.Status.PENDING);
@@ -205,7 +206,7 @@ test('State.apply HTLC_REFUND reports hash failures, hash mismatches, and signat
         console.error = (...args) => logs.push(args.join(' '));
         try {
             await applyWithEntryOverrides(context, payload,
-                new Map([[EntryType.EPOCH_CURRENT, decodeHtlcLockPayload(lockPayload).hlo.re]]));
+                htlcEpochEntries(decodeHtlcLockPayload(lockPayload).hlo.re));
         } finally {
             tracCryptoApi.hash.blake3Safe = originalHash;
             console.error = originalConsoleError;
@@ -239,7 +240,7 @@ test('State.apply HTLC_REFUND distinguishes invalid submitter addresses from pub
         const logs = [];
         console.error = (...args) => logs.push(args.join(' '));
         try {
-            await applyWithEntryOverrides(context, payload, new Map([[EntryType.EPOCH_CURRENT, refundEpoch]]));
+            await applyWithEntryOverrides(context, payload, htlcEpochEntries(refundEpoch));
         } finally {
             console.error = originalConsoleError;
         }
@@ -272,7 +273,7 @@ test('State.apply HTLC_REFUND rejects missing or forged validator metadata', asy
         await applyWithEntryOverrides(
             context,
             payload,
-            new Map([[EntryType.EPOCH_CURRENT, refundEpoch]])
+            htlcEpochEntries(refundEpoch)
         );
         t.is((await readLockState(validatorPeer.base, lockPayload)).escrow.status, escrowEntryUtils.Status.PENDING);
         t.is(await readRefundRecord(validatorPeer.base, payload), null);
@@ -291,7 +292,7 @@ test('State.apply HTLC_REFUND requires the validator signer to own the publishin
     const makerBefore = await readNodeEntry(validatorPeer.base, makerPeer.wallet.address);
 
     await applyWithEntryOverrides(context, refundPayload,
-        new Map([[EntryType.EPOCH_CURRENT, decodeHtlcLockPayload(lockPayload).hlo.re]]));
+        htlcEpochEntries(decodeHtlcLockPayload(lockPayload).hlo.re));
 
     t.is((await readLockState(validatorPeer.base, lockPayload)).escrow.status, escrowEntryUtils.Status.PENDING);
     t.ok(b4a.equals((await readNodeEntry(validatorPeer.base, makerPeer.wallet.address)).balance,
@@ -315,7 +316,7 @@ test('State.apply HTLC_REFUND rejects matching submitter and validator nonces or
         modify(invalidRefund);
         const payload = safeEncodeApplyOperation(invalidRefund);
         await applyWithEntryOverrides(context, payload,
-            new Map([[EntryType.EPOCH_CURRENT, decodeHtlcLockPayload(lockPayload).hlo.re]]));
+            htlcEpochEntries(decodeHtlcLockPayload(lockPayload).hlo.re));
 
         t.is((await readLockState(validatorPeer.base, lockPayload)).escrow.status, escrowEntryUtils.Status.PENDING);
         t.ok(b4a.equals((await readNodeEntry(validatorPeer.base, makerPeer.wallet.address)).balance,
@@ -336,7 +337,7 @@ test('State.apply HTLC_REFUND pays once for competing refunds in the same batch'
     await applyWithEntryOverrides(
         context,
         [first, second],
-        new Map([[EntryType.EPOCH_CURRENT, decodeHtlcLockPayload(lockPayload).hlo.re]])
+        htlcEpochEntries(decodeHtlcLockPayload(lockPayload).hlo.re)
     );
 
     const refundAmount = toBalance(DEFAULT_PRINCIPAL).add(toBalance(DEFAULT_SURCHARGE));
@@ -356,10 +357,10 @@ test('State.apply HTLC_REFUND does not pay again across separate batches or repl
     const second = await buildRefundPayload(context, lockPayload);
     const refundEpoch = decodeHtlcLockPayload(lockPayload).hlo.re;
 
-    await applyWithEntryOverrides(context, first, new Map([[EntryType.EPOCH_CURRENT, refundEpoch]]));
+    await applyWithEntryOverrides(context, first, htlcEpochEntries(refundEpoch));
     const makerAfterFirst = await readNodeEntry(validatorPeer.base, makerPeer.wallet.address);
-    await applyWithEntryOverrides(context, second, new Map([[EntryType.EPOCH_CURRENT, refundEpoch]]));
-    await applyWithEntryOverrides(context, first, new Map([[EntryType.EPOCH_CURRENT, refundEpoch]]));
+    await applyWithEntryOverrides(context, second, htlcEpochEntries(refundEpoch));
+    await applyWithEntryOverrides(context, first, htlcEpochEntries(refundEpoch));
 
     t.ok(b4a.equals((await readNodeEntry(validatorPeer.base, makerPeer.wallet.address)).balance,
         makerAfterFirst.balance), 'principal and surcharge are returned only once');
@@ -378,16 +379,17 @@ test('State.apply HTLC_REFUND rejects missing or corrupt escrow and epoch state'
     const escrowKey = EntryType.HTLC_ESCROW + b4a.toString(decodeHtlcLockPayload(lockPayload).hlo.tx, 'hex');
     const makerBefore = await readNodeEntry(validatorPeer.base, makerPeer.wallet.address);
 
-    for (const overrides of [
-        new Map([[EntryType.EPOCH_CURRENT, refundEpoch], [escrowKey, null]]),
-        new Map([[EntryType.EPOCH_CURRENT, refundEpoch], [escrowKey, b4a.from([1])]]),
-        new Map([[EntryType.EPOCH_CURRENT, null]]),
+    const preGenesis = await buildRefundPayload(context, lockPayload, {txValidity: await deriveIndexerSequenceState(validatorPeer.base)});
+    for (const [payload, overrides] of [
+        [refundPayload, new Map([...htlcEpochEntries(refundEpoch), [escrowKey, null]])],
+        [refundPayload, new Map([...htlcEpochEntries(refundEpoch), [escrowKey, b4a.from([1])]])],
+        [preGenesis, new Map([[EntryType.EPOCH_CURRENT, null]])],
     ]) {
-        await applyWithEntryOverrides(context, refundPayload, overrides);
+        await applyWithEntryOverrides(context, payload, overrides);
         t.is((await readLockState(validatorPeer.base, lockPayload)).escrow.status, escrowEntryUtils.Status.PENDING);
         t.ok(b4a.equals((await readNodeEntry(validatorPeer.base, makerPeer.wallet.address)).balance,
             makerBefore.balance));
-        t.is(await readRefundRecord(validatorPeer.base, refundPayload), null);
+        t.is(await readRefundRecord(validatorPeer.base, payload), null);
     }
 });
 
@@ -404,7 +406,7 @@ test('State.apply HTLC_REFUND rejects recipient overflow or corruption without s
         const makerBefore = await readNodeEntry(validatorPeer.base, makerPeer.wallet.address);
 
         await applyWithEntryOverrides(context, refundPayload, new Map([
-            [EntryType.EPOCH_CURRENT, decodeHtlcLockPayload(lockPayload).hlo.re],
+            ...htlcEpochEntries(decodeHtlcLockPayload(lockPayload).hlo.re),
             [makerPeer.wallet.address, recipientOverride],
         ]));
 
@@ -427,7 +429,7 @@ test('State.apply HTLC_REFUND rejects stale validity and validator self-validati
     const selfValidated = await buildRefundPayload(context, lockPayload, {wallet: validatorPeer.wallet});
 
     for (const payload of [stale, selfValidated]) {
-        await applyWithEntryOverrides(context, payload, new Map([[EntryType.EPOCH_CURRENT, refundEpoch]]));
+        await applyWithEntryOverrides(context, payload, htlcEpochEntries(refundEpoch));
         t.is((await readLockState(validatorPeer.base, lockPayload)).escrow.status, escrowEntryUtils.Status.PENDING);
         t.ok(b4a.equals((await readNodeEntry(validatorPeer.base, makerPeer.wallet.address)).balance,
             makerBefore.balance));
@@ -442,7 +444,7 @@ test('State.apply HTLC_REFUND preserves metadata and its omission through settle
         const lockPayload = await buildHtlcLockPayload(context, {metadata});
         await appendHtlcLock(context, lockPayload);
         const refundPayload = await buildRefundPayload(context, lockPayload);
-        const overrides = new Map([[EntryType.EPOCH_CURRENT, decodeHtlcLockPayload(lockPayload).hlo.re]]);
+        const overrides = htlcEpochEntries(decodeHtlcLockPayload(lockPayload).hlo.re);
         await applyWithEntryOverrides(context, refundPayload, overrides);
         const settled = await readLockState(validatorPeer.base, lockPayload);
         t.is(settled.escrow.status, escrowEntryUtils.Status.REFUNDED);
