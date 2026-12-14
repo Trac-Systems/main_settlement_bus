@@ -5,6 +5,10 @@ async function runStateTests() {
     test.pause();
     await import('./StateValidationSchema/stateValidationSchema.test.js');
     await import('./StateEventQueue.test.js');
+    await import('./api/reads.test.js');
+    await import('./api/membership.test.js');
+    await import('./api/epochs.test.js');
+    await import('./api/writes.test.js');
     await import('./utils/address.test.js');
     await import('./utils/adminEntry.test.js');
     await import('./utils/balance.test.js');

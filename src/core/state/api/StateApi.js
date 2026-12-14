@@ -18,48 +18,100 @@ import { decodeVersionedConsensusConfig } from '../../../utils/consensusConfig.j
 import { readEpochAppenderSelectionContext, readEpochAppendOutcome } from '../../consensus/epochAppenderSelection/epochAppenderSelectionLedgerReader.js';
 import _ from 'lodash';
 
+/**
+ * @import { AdminEntry } from '../utils/adminEntry.js'
+ * @import { NodeEntry } from '../utils/nodeEntry.js'
+ * @import { ConsensusConfig } from '../../../utils/consensusConfig.js'
+ * @import { EpochAppenderSelectionContext, EpochAppendPublication, EpochAppendOutcomeResult } from '../../consensus/epochAppenderSelection/epochAppenderSelectionState.js'
+ */
+
+/**
+ * @typedef {object} PublicationReceipt
+ * @property {string} txHash Transaction hash supplied by the caller.
+ * @property {Buffer} completeTx Encoded transaction supplied to Autobase.
+ * @property {Buffer|null} proof Encoded Hypercore proof, or `null` if unavailable.
+ * @property {string|null} proofError Reason the proof is unavailable, or `null` on success.
+ * @property {Date} timestamp Local time recorded after appending the batch.
+ * @property {number} blockNumber Zero-based block index in the local writer log.
+ */
+
+/**
+ * @typedef {object} VerifiedPublicationProof
+ * @property {{index: number, value: Buffer}} block Proven writer block and its raw bytes.
+ * @property {{signers: Array<{publicKey: Buffer}>}} manifest Hypercore manifest identifying the writer.
+ * @property {{start: number, length: number, signature: Buffer}} upgrade Signed tree upgrade covering the block.
+ */
+
+/**
+ * Adds the state API to a base class. Signed reads use the confirmed prefix of the
+ * application view. Unsigned reads include changes that may still be reordered.
+ *
+ * @template {function(new: *, ...*)} T
+ * @param {T} baseState Base class for the state mixins.
+ * @returns A subclass with state queries and queued writes.
+ */
 export const stateApi = baseState => class extends baseState {
 
+    /**
+     * @returns {boolean} Whether the local Autobase writer can append operations.
+     */
     isWritable() {
         return this._base.writable;
     }
 
+    /**
+     * @returns {boolean} Whether Autobase currently treats the local writer as an indexer.
+     */
     isIndexer() {
         return this._base.isIndexer;
     }
 
+    /**
+     * @returns {Promise<number>} Number of indexers in the current Autobase system view.
+     */
     async indexerCount() {
         return (await this.getIndexersEntry()).length;
     }
 
+    /**
+     * @returns {number} Total application view length, including pending changes.
+     */
     getUnsignedLength() {
         return this._base.view.core.length;
     }
 
+    /**
+     * @returns {number} Length of the signed prefix of the application view.
+     */
     getSignedLength() {
         return this._base.view.core.signedLength;
     }
 
     /**
-     * Reads the current epoch id from signed state.
+     * Reads the current epoch ID from signed state.
      *
-     * @returns {Promise<bigint|null>} Current epoch id, or `null` when genesis
-     * epoch state has not been initialized.
+     * @returns {Promise<bigint|null>} Epoch ID, or `null` before genesis.
+     * @throws {RangeError} If the stored value is too short to read a 64-bit ID.
      */
     async getCurrentEpoch() {
         const currentEpoch = await this.getSigned(EntryType.EPOCH_CURRENT);
         return _.isNil(currentEpoch) ? null : currentEpoch.readBigUInt64BE(0);
     }
 
+    /**
+     * Reads the current epoch ID including pending epoch changes.
+     *
+     * @returns {Promise<bigint|null>} Epoch ID, or `null` for a missing or malformed entry.
+     */
     async getCurrentEpochUnsigned() {
         const currentEpoch = await this.get(EntryType.EPOCH_CURRENT);
         return isBufferValid(currentEpoch, EPOCH_BYTE_LENGTH) ? currentEpoch.readBigUInt64BE(0) : null;
     }
 
     /**
-     * Reads the required current epoch id from signed state.
+     * Requires an initialized epoch in signed state.
      *
-     * @returns {Promise<bigint>} Current epoch id.
+     * @returns {Promise<bigint>} Current epoch ID, including `0n` for genesis.
      * @throws {Error} When genesis epoch state has not been initialized.
      */
     async requireCurrentEpoch() {
@@ -73,11 +125,11 @@ export const stateApi = baseState => class extends baseState {
     }
 
     /**
-     * Reads the epoch hash stored under `/epoch/<epoch>`.
+     * Reads the signed epoch hash stored under `/epoch/<epoch>`.
      *
-     * @param {bigint|number|string} count Epoch id.
+     * @param {bigint|number|string} count Epoch ID. Use a bigint or string above the safe integer range.
      * @returns {Promise<Buffer|null>} Epoch hash, or `null` when the epoch is not stored.
-     * @throws {Error} When epoch id is missing or invalid.
+     * @throws {Error} If the ID is missing or cannot be converted to a bigint.
      */
     async getEpoch(count) {
         if (_.isNil(count)) {
@@ -91,11 +143,11 @@ export const stateApi = baseState => class extends baseState {
     }
 
     /**
-     * Reads the required epoch hash stored under `/epoch/<epoch>`.
+     * Requires the signed epoch hash stored under `/epoch/<epoch>`.
      *
-     * @param {bigint|number|string} count Epoch id.
+     * @param {bigint|number|string} count Epoch ID.
      * @returns {Promise<Buffer>} Epoch hash.
-     * @throws {Error} When epch id is missing or invalid, or the epoch is not stored.
+     * @throws {Error} If the ID is missing or invalid, or the epoch is absent.
      */
     async requireEpoch(count) {
         const epochHash = await this.getEpoch(count);
@@ -109,9 +161,9 @@ export const stateApi = baseState => class extends baseState {
     }
 
     /**
-     * Reads the encoded epoch record stored under `/epochHash/<epochHash>`.
-     * Decode its { sv, data } envelope with decodeEpochRecord, then decode data
-     * according to the stored sv, not the currently active consensus version.
+     * Reads the signed record stored under `/epochHash/<epochHash>`.
+     * Decode the `{ sv, data }` envelope with `decodeEpochRecord`, then use
+     * the stored schema version `sv` to decode historical data.
      *
      * @param {Buffer|string} epochHash Epoch hash as a buffer or hex string.
      * @returns {Promise<Buffer|null>} Encoded epoch record, or `null` when it is not stored.
@@ -127,7 +179,7 @@ export const stateApi = baseState => class extends baseState {
     }
 
     /**
-     * Reads the required encoded { sv, data } epoch record under `/epochHash/<epochHash>`.
+     * Requires the signed `{ sv, data }` epoch record under `/epochHash/<epochHash>`.
      *
      * @param {Buffer|string} epochHash Epoch hash as a buffer or hex string.
      * @returns {Promise<Buffer>} Encoded epoch record.
@@ -144,16 +196,34 @@ export const stateApi = baseState => class extends baseState {
         return epochProof;
     }
 
+    /**
+     * @returns {Buffer} Shared 16-byte transaction fee in atomic units. Treat it as read-only.
+     */
     getFee() {
         return transactionUtils.FEE;
     }
 
+    /**
+     * Reads a raw value from the live application view, including pending changes.
+     *
+     * @param {string|Buffer} key Entry key.
+     * @returns {Promise<Buffer|null>} Stored bytes, or `null` if the key is absent.
+     */
     async get(key) {
         const result = await this._base.view.get(key);
         if (result === null) return null;
         return result.value;
     }
 
+    /**
+     * Polls the live view for a transaction. Each read follows a delay, so the
+     * last read may finish after the timeout. A match can still be unsigned.
+     *
+     * @param {string} txHash Hex transaction hash.
+     * @param {number} timeout Time in milliseconds during which a new poll may start.
+     * @param {number} [interval=200] Delay in milliseconds before each read.
+     * @returns {Promise<boolean>} Whether a poll found the transaction.
+     */
     async waitForUnsigned(txHash, timeout, interval = 200) {
         const start = Date.now();
         while (Date.now() - start < timeout) {
@@ -167,15 +237,16 @@ export const stateApi = baseState => class extends baseState {
 
     /**
      * Reads a value from the view checked out at the current signed length.
-     * Consensus channel admission uses { wait: false, update: false } to avoid
+     * Consensus channel admission uses `{ wait: false, update: false }` to avoid
      * waiting for replication while deciding whether to open the channel.
      *
      * @param {string|Buffer} key Entry key.
      * @param {object} [options={}] Read options forwarded to Hyperbee.
      * @param {boolean} [options.wait=true] Wait for missing blocks to be replicated.
-     *   When false, a missing block causes an error rather than waiting.
+     *   When false, a missing block causes an error.
      * @param {boolean} [options.update=true] Allow Hyperbee to update an empty view before reading.
-     * @returns {Promise<Buffer|null>} Stored value, or null if the key does not exist.
+     * @returns {Promise<Buffer|null>} Stored bytes, or `null` if the key is absent.
+     * @throws {Error} If the signed checkout cannot read a required block.
      */
     async getSigned(key, options = {}) {
         const view_session = this._base.view.checkout(this._base.view.core.signedLength);
@@ -187,21 +258,46 @@ export const stateApi = baseState => class extends baseState {
         }
     }
 
+    /**
+     * Reads the admin wallet address and writing key from signed state.
+     *
+     * @returns {Promise<AdminEntry|null>} Decoded admin, or `null` for a missing or malformed record.
+     */
     async getAdminEntry() {
         const adminEntry = await this.getSigned(EntryType.ADMIN);
         return adminEntry ? adminEntryUtils.decode(adminEntry, this._config.addressPrefix) : null;
     }
 
+    /**
+     * Reads the node's signed roles, balances and license.
+     *
+     * @param {string} address Bech32m wallet address.
+     * @returns {Promise<NodeEntry|null>} Decoded node, or `null` for a missing or invalid record.
+     */
     async getNodeEntry(address) {
         const nodeEntry = await this.getSigned(address);
         return nodeEntry ? nodeEntryUtils.decode(nodeEntry) : null;
     }
 
+    /**
+     * Reads the node's roles, balances and license including pending changes.
+     *
+     * @param {string} address Bech32m wallet address.
+     * @returns {Promise<NodeEntry|null>} Decoded node, or `null` for a missing or invalid record.
+     */
     async getNodeEntryUnsigned(address) {
         const nodeEntry = await this.get(address);
         return nodeEntry ? nodeEntryUtils.decode(nodeEntry) : null;
     }
 
+    /**
+     * Checks local validator eligibility against Autobase and the live node entry.
+     * The admin indexer has a separate check in `isAdminAllowedToValidate`.
+     *
+     * @param {string} address Local wallet address.
+     * @returns {Promise<boolean>} True when the local node can write and both sources
+     *   identify it as a non-indexer writer.
+     */
     async allowedToValidate(address) {
         const localWritable = this.isWritable(); // signed
         const localIndexer = this.isIndexer(); // signed
@@ -215,16 +311,32 @@ export const stateApi = baseState => class extends baseState {
         return !!(localWritable && !localIndexer) && (unsignedIsWriter && !unsignedIsIndexer)
     }
 
+    /**
+     * @returns {Promise<boolean>} Whether both the local wallet address and writing key
+     *   match the signed admin record.
+     */
     async isAdmin() {
         const adminEntry = await this.getAdminEntry();
         return !!adminEntry && this._wallet?.address === adminEntry?.address && b4a.equals(adminEntry?.wk, this.writingKey)
     }
 
+    /**
+     * Compares only the wallet address with the signed admin record.
+     *
+     * @param {string} targetAddress Wallet address to check.
+     * @returns {Promise<boolean>} Whether the address belongs to the admin.
+     */
     async isAdminAddress(targetAddress) {
         const adminEntry = await this.getAdminEntry();
         return (adminEntry?.address === targetAddress);
     }
 
+    /**
+     * Checks whether the local admin can validate while the network has few writers.
+     *
+     * @returns {Promise<boolean>} True for a writable admin indexer while the count of
+     *   other active writers is below `maxWritersForAdminIndexerConnection`.
+     */
     async isAdminAllowedToValidate() {
         if (!this.isWritable() || !this.isIndexer() || !await this.isAdmin()) return false;
         const activeWriters = await this.getActiveWriterCount(true);
@@ -232,8 +344,12 @@ export const stateApi = baseState => class extends baseState {
     }
 
     /**
-     * Checks a remote validator against the current local view, including pending
-     * role changes. Cached discovery and established transports do not grant a role.
+     * Checks remote validator eligibility. An ordinary writer must hold that role
+     * in both the signed and live views. An indexer must match the signed admin
+     * address and writing key and satisfy the active writer limit.
+     *
+     * @param {string} address Remote wallet address.
+     * @returns {Promise<boolean>} Whether the peer currently qualifies as a validator.
      */
     async isValidatorAddress(address) {
         const entry = await this.getNodeEntryUnsigned(address);
@@ -248,21 +364,33 @@ export const stateApi = baseState => class extends baseState {
         return await this.getActiveWriterCount(true) < this._config.maxWritersForAdminIndexerConnection;
     }
 
+    /**
+     * Checks the whitelist flag in the signed node entry.
+     *
+     * @param {string} address Wallet address to check.
+     * @returns {Promise<boolean>} True only for a valid entry with the whitelist flag set.
+     */
     async isAddressWhitelisted(address) {
         const nodeEntry = await this.getNodeEntry(address);
         if (nodeEntry === null) return false;
         return !!nodeEntry.isWhitelisted;
     }
 
+    /**
+     * Reads indexers in the order maintained by the current Autobase system view.
+     *
+     * @returns {Promise<Array<{key: Buffer, length: number}>>} Writing keys and writer lengths.
+     */
     async getIndexersEntry() {
         return Object.values(this._base.system.indexers);
     }
 
     /**
-     * Checks whether a bech32m address belongs to a registered indexer.
-     * @param {string} targetAddress Address to check.
-     * @param {object} [options] Hyperbee read options, e.g. `wait: false` for channel admission.
-     * @returns {Promise<boolean>} True when the address belongs to an indexer in signed state.
+     * Resolves the current indexer keys through the signed writer address registry.
+     *
+     * @param {string} targetAddress Bech32m wallet address to check.
+     * @param {object} [options] Hyperbee options forwarded to each `getSigned` call.
+     * @returns {Promise<boolean>} Whether a registered indexer matches the address.
      */
     async isIndexerAddress(targetAddress, options) {
         const targetAddressBuffer = addressUtils.addressToBuffer(targetAddress, this._config.addressPrefix);
@@ -275,6 +403,14 @@ export const stateApi = baseState => class extends baseState {
         return false;
     }
 
+    /**
+     * Counts distinct registered wallet addresses among active writers. Skips
+     * removed writers, invalid addresses and all indexers except the admin.
+     * Each counting mode caches its result until the system core length changes.
+     *
+     * @param {boolean} [excludeAdmin=false] Also skip the signed admin address.
+     * @returns {Promise<number>} Active writer count used for validator capacity checks.
+     */
     async getActiveWriterCount(excludeAdmin = false) {
         const cached = this._activeWriterCountCache.get(excludeAdmin);
         const systemLength = this._base.system?.core?.length ?? -1;
@@ -312,15 +448,21 @@ export const stateApi = baseState => class extends baseState {
         return count;
     }
 
+    /**
+     * Asks Autobase to process available updates to the local views.
+     *
+     * @returns {Promise<void>} Resolves when the update finishes.
+     */
     async refresh() {
         return await this._base.update()
     }
 
     /**
-     * Publishes apply events after the related state changes become signed.
-     * The optional length is used by tests which provide their own Autobase instance.
+     * Emits queued apply events whose required view length has been signed.
+     * Later events stay queued for the next update.
      *
-     * @param {number} signedLength current signed view length
+     * @param {number} [signedLength] Signed application view length. Defaults to `getSignedLength()`.
+     * @returns {void}
      */
     handleViewUpdate(signedLength = this.getSignedLength()) {
         this._stateEventQueue.flush(signedLength, (event, ...args) => {
@@ -328,48 +470,103 @@ export const stateApi = baseState => class extends baseState {
         });
     }
 
+    /**
+     * Checks a writing key against the current Autobase indexer list.
+     *
+     * @param {Buffer|null} wk Binary writing key.
+     * @returns {Promise<boolean>} Whether the key is present. A null key returns false.
+     */
     async isWkInIndexersEntry(wk) {
         if (wk === null) return false;
         return Object.values(this._base.system.indexers)
             .some(entry => b4a.equals(entry.key, wk));
     }
 
+    /**
+     * Reads the signed writer index length. Use `getActiveWriterCount` for current membership.
+     *
+     * @returns {Promise<number|null>} Number of indexed entries, or `null` before initialization.
+     */
     async getWriterLength() {
         const writersLength = await this.getSigned(EntryType.WRITERS_LENGTH);
         return writersLength ? lengthEntryUtils.decodeBE(writersLength) : null;
     }
 
-    // Not using it, but figured it might spark an idea for a cli command for licenses count or some util.
+    /**
+     * @returns {Promise<number|null>} Signed license count, or `null` before initialization.
+     */
     async getLicenseCount() {
         const licenseLength = await this.getSigned(EntryType.LICENSE_COUNT);
         return licenseLength ? lengthEntryUtils.decodeBE(licenseLength) : null;
     }
 
+    /**
+     * Looks up a wallet address in the signed license index.
+     *
+     * @param {number} licenseId Numeric license ID.
+     * @returns {Promise<string|null>} Bech32m address, or `null` if missing or invalid.
+     */
     async getAddressByLicenseId(licenseId) {
         const address = await this.getSigned(EntryType.LICENSE_INDEX + licenseId);
         return address ? addressUtils.bufferToAddress(address, this._config.addressPrefix) : null;
     }
 
+    /**
+     * Reads a wallet address from the signed writer index.
+     *
+     * @param {number} index Zero-based writer index.
+     * @returns {Promise<Buffer|null>} Address bytes, or `null` if the entry is absent
+     *   or the index is outside the range from zero to `Number.MAX_SAFE_INTEGER`.
+     */
     async getWriterIndex(index) {
         if (index < 0 || index > Number.MAX_SAFE_INTEGER) return null;
         const writerPublicKey = await this.getSigned(EntryType.WRITERS_INDEX + index);
         return writerPublicKey ? writerPublicKey : null;
     }
 
+    /**
+     * Looks up a deployment in the signed registry.
+     *
+     * @param {string} bootstrap Bootstrap key as 64 hex characters.
+     * @returns {Promise<Buffer|null>} Encoded deployment, or `null` for an invalid or unknown key.
+     */
     async getRegisteredBootstrapEntry(bootstrap) {
         if (!bootstrap || !isHexString(bootstrap) || bootstrap.length !== 64) return null;
         return await this.getSigned(EntryType.DEPLOYMENT + bootstrap);
     }
 
+    /**
+     * Looks up a deployment in the live registry, including pending registrations.
+     *
+     * @param {string} bootstrap Bootstrap key as 64 hex characters.
+     * @returns {Promise<Buffer|null>} Encoded deployment, or `null` for an invalid or unknown key.
+     */
     async getRegisteredBootstrapEntryUnsigned(bootstrap) {
         if (!bootstrap || !isHexString(bootstrap) || bootstrap.length !== 64) return null;
         return await this.get(EntryType.DEPLOYMENT + bootstrap);
     }
 
+    /**
+     * Queues a local Autobase append. Check signed state separately for confirmation.
+     *
+     * @param {Buffer|Buffer[]|null} payload Encoded operation, batch, or `null` to acknowledge the current heads.
+     * @returns {Promise<number>} Local writer length returned by Autobase.
+     * @throws {Error} If Autobase cannot append to the local writer.
+     */
     async append(payload) {
         return this._writeQueue.add(() => this._base.append(payload));
     }
 
+    /**
+     * Appends a batch and builds one proof per block from the same writer snapshot.
+     * A missing block or failed proof sets `proofError` on that receipt and leaves
+     * the remaining receipts available. Publication alone does not confirm execution.
+     *
+     * @param {Buffer[]} batch Encoded transactions in append order.
+     * @param {string[]} batchTxHashes One hex transaction hash per batch item, in the same order.
+     * @returns {Promise<PublicationReceipt[]>} Receipts in batch order.
+     * @throws {Error} If the append fails or the snapshot cannot be opened, read or closed.
+     */
     async appendWithProofOfPublication(batch, batchTxHashes) {
         return this._writeQueue.add(async () => {
 
@@ -423,6 +620,15 @@ export const stateApi = baseState => class extends baseState {
         });
     }
 
+    /**
+     * Verifies that the block belongs to a Hypercore head signed by the writer
+     * beyond any inherited prologue. Callers must still match the writer and
+     * block contents to the expected transaction.
+     *
+     * @param {Buffer} buffer Encoded publication proof prefixed with the discovery key.
+     * @returns {Promise<{proof: VerifiedPublicationProof}>} Decoded and verified Hypercore proof.
+     * @throws {Error} If the proof cannot be decoded or verified.
+     */
     async verifyProofOfPublication(buffer) {
         // The signed writer registry can arrive before the writer's Hypercore manifest.
         const state = { buffer, start: 0, end: buffer.byteLength };
@@ -447,6 +653,11 @@ export const stateApi = baseState => class extends baseState {
         return { proof };
     }
 
+    /**
+     * Hashes the concatenated indexer keys in system order. Writer lengths are excluded.
+     *
+     * @returns {Promise<Buffer>} BLAKE3 digest of the current indexer sequence.
+     */
     async getIndexerSequenceState() {
         const buf = []
         for (const indexer of Object.values(this._base.system.indexers)) {
@@ -455,6 +666,11 @@ export const stateApi = baseState => class extends baseState {
         return await tracCryptoApi.hash.blake3(b4a.concat(buf));
     }
 
+    /**
+     * Checks the signed balance initialization flag.
+     *
+     * @returns {Promise<boolean>} True only when the stored flag encodes zero.
+     */
     async isInitalizationDisabled() {
         // Retrieve the flag to verify if initialization is allowed
         let initialization = await this.getSigned(EntryType.INITIALIZATION);
@@ -466,6 +682,14 @@ export const stateApi = baseState => class extends baseState {
         }
     }
 
+    /**
+     * Looks up a transaction by its raw hash key in the signed application view.
+     *
+     * @param {string} hash Transaction hash as 64 hex characters.
+     * @returns {Promise<number|null>} Hyperbee sequence number of the signed entry,
+     *   or `null` if the transaction is absent from signed state.
+     * @throws {Error} If the hash does not contain exactly 64 hex characters.
+     */
     async getTransactionConfirmedLength(hash) {
         if (!isHexString(hash) || hash.length !== 64) {
             throw new Error("Invalid hash format");
@@ -480,6 +704,17 @@ export const stateApi = baseState => class extends baseState {
         }
     }
 
+    /**
+     * Scans signed history for transaction and epoch record writes in sequence order.
+     * The end is capped at the current signed length. Equal bounds return an empty array.
+     *
+     * @param {number} startSignedLength Inclusive starting sequence number.
+     * @param {number} endSignedLength Exclusive ending sequence number.
+     * @returns {Promise<Array<{hash: string, confirmed_length: number}>>} Hex hashes and their
+     *   Hyperbee sequence numbers, with the key prefix removed from epoch hashes.
+     * @throws {Error} If the bounds are negative, non-integer or reversed, or a nonempty
+     *   range starts at or beyond the current signed length.
+     */
     async confirmedTransactionsBetween(startSignedLength, endSignedLength) {
         if (!Number.isInteger(startSignedLength) || !Number.isInteger(endSignedLength)) {
             throw new Error("Params must be integer");
@@ -526,11 +761,25 @@ export const stateApi = baseState => class extends baseState {
         return hashes;
     }
 
+    /**
+     * Resolves a writing key to its registered wallet address in the live view.
+     *
+     * @param {string} writingKey Hex-encoded writing key.
+     * @returns {Promise<Buffer|null>} Address bytes, an empty buffer for an invalid
+     *   address, or `null` if the key has no registration.
+     */
     async getRegisteredWriterKey(writingKey) {
         const entry = await this.get(EntryType.WRITER_ADDRESS + writingKey);
         return entry ? addressUtils.addressToBuffer(entry, this._config.addressPrefix) : null;
     }
 
+    /**
+     * Decodes the consensus record selected by the signed config pointer.
+     *
+     * @returns {Promise<ConsensusConfig|null>} Signed config, or `null` if the pointer is absent.
+     * @throws {Error} If the pointer is malformed or the selected record is missing,
+     *   invalid or encoded with an unsupported schema version.
+     */
     async getSignedConsensusConfig() {
         const currentConfigPointer = await this.getSigned(EntryType.CONSENSUS_CONFIG_CURRENT);
         if (_.isNil(currentConfigPointer)) return null;
@@ -549,6 +798,12 @@ export const stateApi = baseState => class extends baseState {
         return decodeVersionedConsensusConfig(encodedConsensusConfig);
     }
 
+    /**
+     * Requires an initialized consensus config in signed state.
+     *
+     * @returns {Promise<ConsensusConfig>} Decoded signed config.
+     * @throws {Error} If the config is uninitialized or cannot be read or decoded.
+     */
     async requireSignedConsensusConfig() {
         const consensusConfig = await this.getSignedConsensusConfig();
         if (_.isNil(consensusConfig)) {
@@ -557,20 +812,41 @@ export const stateApi = baseState => class extends baseState {
         return consensusConfig;
     }
 
-    /** @returns {Promise<import('../../consensus/epochAppenderSelection/epochAppenderSelectionState.js').EpochAppenderSelectionContext>} Signed arbitration context. */
+    /**
+     * Reads the parent epoch, indexer membership and consensus config hash from
+     * one signed checkpoint for the next appender election.
+     *
+     * @returns {Promise<EpochAppenderSelectionContext>} Election context for the next epoch.
+     * @throws {Error} If the checkpoint or required election data is missing or invalid.
+     */
     getEpochAppenderSelectionContext() {
         return readEpochAppenderSelectionContext(this._base, this._config);
     }
 
     /**
-     * @param {import('../../consensus/epochAppenderSelection/epochAppenderSelectionState.js').EpochAppendPublication} publication
-     * @returns {Promise<import('../../consensus/epochAppenderSelection/epochAppenderSelectionState.js').EpochAppendOutcomeResult>}
+     * Checks signed epoch progress and the local writer log for a saved publication.
+     * Another indexer may have advanced the epoch. An unknown outcome leaves the
+     * local append unresolved.
+     *
+     * @param {EpochAppendPublication|null} publication Saved append details, or `null` if unavailable.
+     * @returns {Promise<EpochAppendOutcomeResult>} Epoch advanced, append rejected, or outcome unknown.
+     * @throws {Error} If a required block or signed checkpoint cannot be read.
      */
     getEpochAppendOutcome(publication) {
         return readEpochAppendOutcome(this._base, publication);
     }
 
-    /** Authorizes the epoch append inside the writer queue before writing to Autobase. */
+    /**
+     * Authorizes the epoch inside the write queue immediately before appending.
+     * The callback receives the hex writer key and the next zero-based block index.
+     * It must throw or reject to prevent the write.
+     *
+     * @param {Buffer} payload Encoded epoch operation reserved by the selected appender.
+     * @param {function({writerKey: string, from: number}): Promise<void>} authorizeEpochAppend
+     *   Checks the reservation and saves the writer position.
+     * @returns {Promise<number>} Local writer length after the append.
+     * @throws {Error} If authorization or the append fails.
+     */
     appendEpoch(payload, authorizeEpochAppend) {
         return this._writeQueue.add(async () => {
             await authorizeEpochAppend({
@@ -581,6 +857,14 @@ export const stateApi = baseState => class extends baseState {
         });
     }
 
+    /**
+     * Reads the config pointer and its record from one live snapshot so that
+     * concurrent updates cannot mix versions.
+     *
+     * @returns {Promise<ConsensusConfig|null>} Config including pending changes, or `null` if the pointer is absent.
+     * @throws {Error} If the pointer is malformed or the selected record is missing,
+     *   invalid or encoded with an unsupported schema version.
+     */
     async getUnsignedConsensusConfig() {
         // Keep the pointer and record in the same view while unsigned state can change.
         const snapshot = this._base.view.snapshot();
