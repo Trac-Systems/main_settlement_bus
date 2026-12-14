@@ -58,7 +58,7 @@ test('validator selection follows writer promotions in a local three-indexer, on
     }
     for (let i = 0; i < 6; i++) {
         const sender = i % 2 === 0 ? admin : validator;
-        const validity = await sender.state.getIndexerSequenceState();
+        const validity = await sender.state.getCurrentTxv();
         const message = await applyStateMessageFactory(sender.wallet, sender.config)
             .buildPartialTransferOperationMessage(sender.wallet.address, sender.wallet.address,
                 $TNK(1n), validity, 'json');

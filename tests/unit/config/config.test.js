@@ -16,6 +16,13 @@ test('Config: shipped presets still construct successfully', t => {
     }
 });
 
+test('Config: all networks activate TXV at genesis and ignore local overrides', t => {
+    for (const environment of [ENV.MAINNET, ENV.DEVELOPMENT, ENV.TESTNET1]) {
+        t.is(createConfig(environment, {}).txvActivationEpoch, 0n);
+        t.is(createConfig(environment, { txvActivationEpoch: 123n }).txvActivationEpoch, 0n);
+    }
+});
+
 test('Config: log timestamp can be enabled or disabled', t => {
     t.is(createConfig(ENV.MAINNET, {}).enableLogTimestamp, false);
     t.ok(createConfig(ENV.DEVELOPMENT, {}).enableLogTimestamp);

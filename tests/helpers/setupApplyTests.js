@@ -45,7 +45,7 @@ export function randomBytes(num) {
 export const tick = () => new Promise(resolve => setImmediate(resolve));
 
 export async function fundPeer(admin, toFund, amount) {
-    const txValidity = await admin.msb.state.getIndexerSequenceState()
+    const txValidity = await admin.msb.state.getCurrentTxv()
     const payload = await applyStateMessageFactory(admin.wallet, admin.config)
         .buildCompleteBalanceInitializationMessage(
             admin.wallet.address,
@@ -99,7 +99,7 @@ export async function initMsbAdmin(keyPair, temporaryDirectory, options = {}) {
 
 export async function setupMsbAdmin(keyPair, temporaryDirectory, options = {}) {
     const admin = await initMsbAdmin(keyPair, temporaryDirectory, options);
-    const txValidity = await admin.msb.state.getIndexerSequenceState();
+    const txValidity = await admin.msb.state.getCurrentTxv();
     const payload = await applyStateMessageFactory(admin.wallet, admin.config)
         .buildCompleteAddAdminMessage(admin.wallet.address, admin.msb.state.writingKey, txValidity);
 
@@ -118,7 +118,7 @@ async function promoteToWriter(admin, writerCandidate) {
             isWriter: false,
             isIndexer: false,
         })
-    const validity = await admin.msb.state.getIndexerSequenceState()
+    const validity = await admin.msb.state.getCurrentTxv()
     const req = await applyStateMessageFactory(writerCandidate.wallet, writerCandidate.config)
         .buildPartialAddWriterMessage(
             writerCandidate.wallet.address,
@@ -155,7 +155,7 @@ export async function setupMsbWriter(admin, peerName, peerKeyPair, temporaryDire
 
 export async function setupMsbIndexer(indexerCandidate, admin) {
     try {
-        const validity = await admin.msb.state.getIndexerSequenceState()
+        const validity = await admin.msb.state.getCurrentTxv()
         const payload = await applyStateMessageFactory(admin.wallet, admin.config)
             .buildCompleteAddIndexerMessage(admin.wallet.address, indexerCandidate.wallet.address, validity);
 
@@ -208,7 +208,7 @@ export async function setupWhitelist(admin, whitelistAddresses) {
     // set up mock whitelist
     const originalReadAddressesFromWhitelistFile = fileUtils.readAddressesFromWhitelistFile;
     fileUtils.readAddressesFromWhitelistFile = async () => whitelistAddresses;
-    const validity = await admin.msb.state.getIndexerSequenceState()
+    const validity = await admin.msb.state.getCurrentTxv()
     for (const address of whitelistAddresses) {
         const payload = await applyStateMessageFactory(admin.wallet, admin.config)
             .buildCompleteAppendWhitelistMessage(admin.wallet.address, address, validity);
@@ -256,7 +256,7 @@ export async function initDirectoryStructure(keyPair, config) {
 
 export const deployExternalBootstrap = async (writer, externalNode) => {
     const externalBootstrap = randomBytes(32).toString('hex');
-    const txValidity = await writer.msb.state.getIndexerSequenceState();
+    const txValidity = await writer.msb.state.getCurrentTxv();
     const payload = await applyStateMessageFactory(externalNode.msb.wallet, externalNode.config)
         .buildPartialBootstrapDeploymentMessage(
             externalNode.msb.wallet.address,
@@ -297,7 +297,7 @@ export const generatePostTx = async (writer, externalNode, externalContractBoots
     };
 
     const contentHash = await tracCryptoApi.hash.blake3(JSON.stringify(testObj));
-    const validity = await writer.msb.state.getIndexerSequenceState()
+    const validity = await writer.msb.state.getCurrentTxv()
     const tx = await applyStateMessageFactory(externalNode.wallet, externalNode.config)
         .buildPartialTransactionOperationMessage(
             externalNode.wallet.address,

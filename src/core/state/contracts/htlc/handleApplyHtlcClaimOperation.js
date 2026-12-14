@@ -107,8 +107,7 @@ export const handleApplyHtlcClaimOperation = baseState => class extends baseStat
             return Status.FAILURE;
         }
 
-        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
-        if (indexersSequenceState === null || !b4a.equals(op.hco.txv, indexersSequenceState)) {
+        if (!await this._isTxvValidApply(op.hco.txv, batch, base)) {
             this._safeLogApply(OperationType.HTLC_CLAIM, "Transaction was not executed.", node.from.key);
             return Status.FAILURE;
         }

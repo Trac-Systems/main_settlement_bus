@@ -123,13 +123,7 @@ export const handleApplyTxOperation = baseState => class extends baseState {
         };
 
         // verify tx validity - prevent deferred execution attack
-        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
-        if (indexersSequenceState === null) {
-            this._safeLogApply(OperationType.TX, "Indexer sequence state is invalid.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        if (!b4a.equals(op.txo.txv, indexersSequenceState)) {
+        if (!await this._isTxvValidApply(op.txo.txv, batch, base)) {
             this._safeLogApply(OperationType.TX, "Transaction was not executed.", node.from.key)
             return Status.FAILURE;
         };

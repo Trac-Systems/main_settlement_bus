@@ -198,7 +198,7 @@ export async function createConsensusNetwork(t, {
 
     const proposer = nodes[0];
     async function appendAdmin(build) {
-        const validity = await proposer.state.getIndexerSequenceState();
+        const validity = await proposer.state.getCurrentTxv();
         const factory = applyStateMessageFactory(proposer.wallet, proposer.config);
         await proposer.state.append(encodeApplyOperation(await build(factory, validity)));
     }
@@ -259,7 +259,7 @@ export async function createConsensusNetwork(t, {
         await waitForReplication(`writer ${node.id} whitelisted`, async () =>
             Boolean(await node.state.getSigned(node.wallet.address))
         );
-        const validity = await proposer.state.getIndexerSequenceState();
+        const validity = await proposer.state.getCurrentTxv();
         const partial = await applyStateMessageFactory(node.wallet, node.config).buildPartialAddWriterMessage(
             node.wallet.address, node.state.writingKey.toString('hex'), validity.toString('hex'), 'json'
         );

@@ -1,7 +1,7 @@
 import b4a from 'b4a';
 import { applyStateMessageFactory } from '../../../../../src/messages/state/applyStateMessageFactory.js';
 import { safeEncodeApplyOperation } from '../../../../../src/codecs/apply/applyOperationCodec.js';
-import { deriveIndexerSequenceState, eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
+import { deriveTxv, eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
 import { safeDecodeApplyOperation } from '../../../../../src/codecs/apply/applyOperationCodec.js';
 import nodeEntryUtils, { ZERO_LICENSE } from '../../../../../src/core/state/utils/nodeEntry.js';
 import lengthEntryUtils from '../../../../../src/core/state/utils/lengthEntry.js';
@@ -103,7 +103,7 @@ export async function buildAddWriterPayload(
         writerKeyBuffer = null
     } = {}
 ) {
-    const txValidity = await deriveIndexerSequenceState(validatorPeer.base);
+    const txValidity = await deriveTxv(validatorPeer.base);
     const writingKey = writerKeyBuffer ?? readerPeer.base.local.key;
     const partial = await applyStateMessageFactory(readerPeer.wallet, config)
         .buildPartialAddWriterMessage(
@@ -167,7 +167,7 @@ export async function buildRemoveWriterPayload(
         writerKeyBuffer = null
     } = {}
 ) {
-    const txValidity = await deriveIndexerSequenceState(validatorPeer.base);
+    const txValidity = await deriveTxv(validatorPeer.base);
     const writerKey = writerKeyBuffer ?? readerPeer.base.local.key;
     const partial = await applyStateMessageFactory(readerPeer.wallet, config)
         .buildPartialRemoveWriterMessage(
