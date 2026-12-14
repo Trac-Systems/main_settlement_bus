@@ -12,6 +12,7 @@ import {
     safeEncodeApplyOperation,
 } from '../../../src/codecs/apply/applyOperationCodec.js';
 import fixtures from '../../fixtures/applyOperation.fixtures.js';
+import compatibilityFixtures from './applyOperationCompatibility.fixtures.js';
 
 const { Operation } = applyOperationsGenerated.apply.operations;
 const { EpochProofV1 } = consensusV1Generated.common.consensus;
@@ -135,6 +136,15 @@ function getValidSetEpochOperation() {
         }
     };
 }
+
+test('Apply codec preserves historical transaction fields and wire bytes', t => {
+    for (const { name, wire, expected } of compatibilityFixtures) {
+        const bytes = b4a.from(wire, 'base64');
+        const operation = safeDecodeApplyOperation(bytes);
+        t.alike(operation, expected, `${name} has the same fields as in protobufjs 7.6.5`);
+        t.alike(safeEncodeApplyOperation(operation), bytes, `${name} re-encodes to its original bytes`);
+    }
+});
 
 test('Apply generated codec encodes and decodes operation payloads', t => {
     for (const [key, payload] of applyPayloads) {

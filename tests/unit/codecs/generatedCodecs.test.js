@@ -80,8 +80,17 @@ for (const [name, Message, fields] of cases) {
         const delimited = [wire.length, ...wire];
         assertBytes(t, Message.encodeDelimited(payload).finish(), delimited);
         const reader = new protobuf.Reader([...delimited, ...delimited]);
+        const readBytes = reader.bytes.bind(reader);
+        const byteReadLimits = [];
+        reader.bytes = function () {
+            byteReadLimits.push(this.len);
+            return readBytes();
+        };
         for (let i = 0; i < 2; i++) {
+            byteReadLimits.length = 0;
             assertBytes(t, Message.decodeDelimited(reader)[first], [0, 255]);
+            const end = (i + 1) * delimited.length;
+            t.alike(byteReadLimits, [end, end], 'both fields are bounded by the current message');
         }
         t.is(reader.pos, reader.len, 'the supplied reader advances across both messages');
         assertBytes(t, Message.decodeDelimited(b4a.from(delimited))[second], []);
