@@ -1,7 +1,7 @@
 {
   "name": "trac-msb",
   "main": "msb.mjs",
-  "version": "0.2.31",
+  "version": "0.2.32",
   "pear": {
     "name": "trac-msb",
     "type": "terminal"
@@ -68,7 +68,7 @@
     "p-queue": "^9.1.0",
     "pear-runtime": "1.3.1",
     "process": "npm:bare-process@4.2.2",
-    "protobufjs": "^7.5.4",
+    "protobufjs": "7.6.6",
     "protocol-buffers-encodings": "1.2.0",
     "protomux": "3.10.1",
     "protomux-wakeup": "2.4.0",
@@ -87,7 +87,7 @@
     "eslint": "^9.39.4",
     "esmock": "^2.7.2",
     "jest": "^30.1.3",
-    "protobufjs-cli": "^1.2.0",
+    "protobufjs-cli": "1.3.3",
     "protocol-buffers": "^4.2.0",
     "sinon": "^21.0.0",
     "supertest": "^7.1.4"
@@ -97,7 +97,7 @@
       "uuid": "11.1.1"
     },
     "glob": "14.0.6",
-    "minimatch@10 || 11": "11.0.9"
+    "minimatch@10 || 11": "11.0.10"
   },
   "publishConfig": {
     "registry": "https://registry.npmjs.org",
