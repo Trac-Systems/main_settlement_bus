@@ -1,7 +1,7 @@
 import b4a from 'b4a';
 import tracCryptoApi from 'trac-crypto-api';
 import { applyStateMessageFactory } from '../../../../../src/messages/state/applyStateMessageFactory.js';
-import { deriveTxv, eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
+import { deriveIndexerSequenceState, eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
 import {
     setupAdminNetwork,
     initializeBalances,
@@ -120,7 +120,7 @@ export async function buildTransferPayload(
     }
 
     const resolvedTxValidity =
-		txValidity ?? (await deriveTxv(validatorPeer.base));
+		txValidity ?? (await deriveIndexerSequenceState(validatorPeer.base));
 
     const partial = await applyStateMessageFactory(senderPeer.wallet, config)
         .buildPartialTransferOperationMessage(
@@ -171,7 +171,7 @@ export async function snapshotTransferEntries(
         validatorPeer.base.view.get(senderPeer.wallet.address),
         recipientPeer ? validatorPeer.base.view.get(recipientPeer.wallet.address) : null,
         validatorPeer.base.view.get(validatorPeer.wallet.address),
-        deriveTxv(validatorPeer.base)
+        deriveIndexerSequenceState(validatorPeer.base)
     ]);
 
     return {

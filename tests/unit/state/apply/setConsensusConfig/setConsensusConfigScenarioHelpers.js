@@ -2,7 +2,7 @@ import b4a from 'b4a';
 import { setupStateNetwork } from '../../../../helpers/StateNetworkFactory.js';
 import {
     defaultOpenHyperbeeView,
-    deriveTxv,
+    deriveIndexerSequenceState,
     eventFlush,
     seedBootstrapIndexer
 } from '../../../../helpers/autobaseTestHelpers.js';
@@ -85,7 +85,7 @@ export async function buildSetConsensusConfigPayload(
     } = {}
 ) {
     const effectiveTxValidity = txValidity ??
-        await deriveTxv(context.adminBootstrap.base);
+        await deriveIndexerSequenceState(context.adminBootstrap.base);
     const effectiveConfigData = configData ?? encodeVdfConfig({
         difficulty: uint32ToBuffer(difficulty),
         discriminantBitSize: uint16ToBuffer(discriminantBitSize)
@@ -332,7 +332,7 @@ function isCurrentConfigKey(key) {
 
 export async function initializeGenesisEpoch(context) {
     const adminNode = context.adminBootstrap;
-    const txValidity = await deriveTxv(adminNode.base);
+    const txValidity = await deriveIndexerSequenceState(adminNode.base);
     const encodedConsensusConfig = encodeConsensusConfig({
         sv: b4a.from([1]),
         cd: encodeVdfConfig({

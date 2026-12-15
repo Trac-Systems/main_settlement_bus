@@ -10,39 +10,6 @@ import { buildAddAdminRequesterPayload } from '../apply/addAdmin/addAdminScenari
 import { buildSetGenesisEpochPayload } from '../apply/setGenesisEpoch/setGenesisEpochScenarioHelpers.js';
 import { createStateApi } from './stateApiTestHelpers.js';
 
-test('StateApi switches TXV at signed genesis and ignores pending epoch and indexer changes', async t => {
-    const { state, base, view, signed, unsigned } = createStateApi();
-    const genesis = b4a.alloc(32, 1);
-    const next = b4a.alloc(32, 2);
-    unsigned.set(EntryType.EPOCH_CURRENT, uint64ToBuffer(0n));
-    unsigned.set(EntryType.EPOCH + '0', genesis);
-    t.alike(await state.getCurrentTxv(), await state.getIndexerSequenceState());
-
-    signed.set(EntryType.EPOCH_CURRENT, uint64ToBuffer(0n));
-    signed.set(EntryType.EPOCH + '0', genesis);
-    unsigned.set(EntryType.EPOCH_CURRENT, uint64ToBuffer(1n));
-    unsigned.set(EntryType.EPOCH + '1', next);
-    base.system.indexers = [{ key: b4a.alloc(32, 7) }];
-    t.alike(await state.getCurrentTxv(), genesis);
-    const checkout = view.checkout.lastCall.returnValue;
-    t.alike(checkout.get.args, [[EntryType.EPOCH_CURRENT], [EntryType.EPOCH + '0']]);
-    t.ok(checkout.close.calledOnce);
-
-    view.core.signedLength++;
-    signed.set(EntryType.EPOCH_CURRENT, uint64ToBuffer(1n));
-    signed.set(EntryType.EPOCH + '1', next);
-    t.alike(await state.getCurrentTxv(), next);
-    t.ok(view.checkout.lastCall.calledWithExactly(view.core.signedLength));
-    t.alike(view.checkout.lastCall.returnValue.get.args, [[EntryType.EPOCH_CURRENT], [EntryType.EPOCH + '1']]);
-});
-
-test('StateApi closes the signed checkout and reports missing epoch data without falling back to indexer TXV', async t => {
-    const { state, view, signed } = createStateApi();
-    signed.set(EntryType.EPOCH_CURRENT, uint64ToBuffer(1n));
-    await t.exception(() => state.getCurrentTxv(), /missing epoch hash for 1/);
-    t.ok(view.checkout.firstCall.returnValue.close.calledOnce);
-});
-
 test('StateApi distinguishes an absent epoch, genesis and an unsigned epoch above the safe integer range', async t => {
     const { state, signed, unsigned } = createStateApi();
     t.is(await state.getCurrentEpoch(), null);

@@ -92,7 +92,13 @@ export const handleApplySetConsensusConfig = baseState => class extends baseStat
             return Status.FAILURE;
         }
 
-        if (!await this._isTxvValidApply(op.cco.txv, batch, base)) {
+        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
+        if (indexersSequenceState === null) {
+            this._safeLogApply(OperationType.SET_CONSENSUS_CONFIG, "Indexer sequence state is invalid.", node.from.key)
+            return Status.FAILURE;
+        }
+
+        if (!b4a.equals(op.cco.txv, indexersSequenceState)) {
             this._safeLogApply(OperationType.SET_CONSENSUS_CONFIG, "Transaction was not executed.", node.from.key)
             return Status.FAILURE;
         }

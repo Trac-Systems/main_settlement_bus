@@ -22,17 +22,9 @@ if (typeof globalThis.Bare !== 'undefined') {
         const appends = sinon.spy(proposer.operations, 'appendSetEpoch');
         const start = state.getSignedLength();
 
-        async function assertTxv(epoch) {
-            const txv = (await state.requireEpoch(epoch)).toString('hex');
-            t.alike(await callEpochRpc(msb, '/v1/txv'), { status: 200, body: { txv } },
-                `TXV matches signed epoch ${epoch}`);
-        }
-
-        await assertTxv(0n);
         const first = network.startRound();
         await assertSignedEpoch(t, network);
         await waitFor('first epoch round completion', () => first.completed);
-        await assertTxv(1n);
 
         let transaction;
         await network.appendAdmin(async (factory, validity) => {
@@ -51,7 +43,6 @@ if (typeof globalThis.Bare !== 'undefined') {
         const second = network.startRound();
         await assertSignedEpoch(t, network, { epoch: 2n });
         await waitFor('second epoch round completion', () => second.completed);
-        await assertTxv(2n);
 
         const confirmed = await callEpochRpc(msb, '/v1/confirmed-length');
         t.is(confirmed.status, 200);

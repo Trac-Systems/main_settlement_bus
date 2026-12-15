@@ -115,7 +115,13 @@ export const handleApplyInitializeBalanceOperation = baseState => class extends 
         };
 
         // Verify tx validity - prevent deferred execution attack
-        if (!await this._isTxvValidApply(op.bio.txv, batch, base)) {
+        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
+        if (indexersSequenceState === null) {
+            this._safeLogApply(OperationType.BALANCE_INITIALIZATION, "Indexer sequence state is invalid.", node.from.key)
+            return Status.FAILURE;
+        };
+
+        if (!b4a.equals(op.bio.txv, indexersSequenceState)) {
             this._safeLogApply(OperationType.BALANCE_INITIALIZATION, "Transaction was not executed.", node.from.key)
             return Status.FAILURE;
         };

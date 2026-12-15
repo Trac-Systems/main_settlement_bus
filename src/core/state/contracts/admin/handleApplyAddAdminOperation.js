@@ -72,7 +72,13 @@ export const handleApplyAddAdminOperation = baseState => class extends baseState
         };
 
         // verify tx validity - prevent deferred execution attack
-        if (!await this._isTxvValidApply(op.cao.txv, batch, base)) {
+        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
+        if (indexersSequenceState === null) {
+            this._safeLogApply(OperationType.ADD_ADMIN, "Indexer sequence state is invalid.", node.from.key)
+            return Status.FAILURE;
+        };
+
+        if (!b4a.equals(op.cao.txv, indexersSequenceState)) {
             this._safeLogApply(OperationType.ADD_ADMIN, "Transaction was not executed.", node.from.key)
             return Status.FAILURE;
         };

@@ -185,7 +185,7 @@ class PartialOperationValidator {
     }
 
     async validateTransactionValidity(payload) {
-        const currentTxv = await this.state.getCurrentTxv()
+        const currentTxv = await this.state.getIndexerSequenceState()
         const operationKey = operationsUtils.operationToPayload(payload.type);
         const operation = payload[operationKey];
         const incomingTxv = operation.txv

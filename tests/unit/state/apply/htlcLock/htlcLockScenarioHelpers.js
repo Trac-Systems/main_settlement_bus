@@ -12,7 +12,7 @@ import * as escrowEntryUtils from '../../../../../src/core/state/utils/escrowEnt
 import {$TNK} from '../../../../../src/core/state/utils/balance.js';
 import {EntryType} from '../../../../../src/utils/constants.js';
 import {uint64ToBuffer} from '../../../../../src/utils/buffer.js';
-import {deriveTxv, eventFlush} from '../../../../helpers/autobaseTestHelpers.js';
+import {deriveIndexerSequenceState, eventFlush} from '../../../../helpers/autobaseTestHelpers.js';
 import {config} from '../../../../helpers/config.js';
 import {createHtlcLockTransactionHash} from '../../../../helpers/htlcLock.js';
 import {
@@ -74,7 +74,7 @@ export async function buildHtlcLockPayload(
     const metadata = Object.hasOwn(options, 'metadata') ? options.metadata : DEFAULT_METADATA;
     const {makerPeer, claimantPeer} = context.htlcLockScenario;
     const validatorPeer = signingValidatorPeer;
-    const txValidity = suppliedTxValidity ?? await deriveTxv(validatorPeer.base);
+    const txValidity = suppliedTxValidity ?? await deriveIndexerSequenceState(validatorPeer.base);
     const signerSet = [makerPeer.wallet.publicKey];
     const lock = {
         claimAddress: claimantPeer.wallet.address,
@@ -144,18 +144,8 @@ export async function appendHtlcLockAtCurrentEpoch(context, payload, currentEpoc
     await applyWithEntryOverrides(
         context,
         payload,
-        htlcEpochEntries(uint64ToBuffer(currentEpoch))
+        new Map([[EntryType.EPOCH_CURRENT, uint64ToBuffer(currentEpoch)]])
     );
-}
-
-// When advancing the clock in HTLC tests, supply the matching TXV records too.
-// Epoch zero already has its real genesis hash in the application view.
-export function htlcEpochEntries(epochBuffer) {
-    const epoch = epochBuffer.readBigUInt64BE(0);
-    const entries = new Map([[EntryType.EPOCH_CURRENT, epochBuffer]]);
-    if (epoch > 0n) entries.set(EntryType.EPOCH + epoch, tracCryptoApi.hash.sha256(epochBuffer));
-    if (epoch > 1n) entries.set(EntryType.EPOCH + (epoch - 1n), tracCryptoApi.hash.sha256(uint64ToBuffer(epoch - 1n)));
-    return entries;
 }
 
 export async function appendHtlcLockBatch(context, payloads) {

@@ -23,7 +23,7 @@ test('requester verifies an ordinary validator publication before its writer man
     const { state: requesterState } = requester;
     await admin.state.append(null);
     await admin.state.append(encodeApplyOperation(await applyStateMessageFactory(admin.wallet, config)
-        .buildCompleteAddAdminMessage(admin.wallet.address, admin.state.writingKey, await admin.state.getCurrentTxv())));
+        .buildCompleteAddAdminMessage(admin.wallet.address, admin.state.writingKey, await admin.state.getIndexerSequenceState())));
     await initializeBalances(network, [[validatorPeer.wallet.address, $TNK(10n)], [requester.wallet.address, $TNK(10n)]]);
     await whitelistAddress(network, validatorPeer.wallet.address);
     await admin.state.append(await buildAddWriterPayload(network, { readerPeer: validatorPeer }));
@@ -38,7 +38,7 @@ test('requester verifies an ordinary validator publication before its writer man
     const publisherFactory = applyStateMessageFactory(validatorPeer.wallet, config);
     const buildRequest = async () => applyStateMessageFactory(requester.wallet, config).buildPartialBootstrapDeploymentMessage(
         requester.wallet.address, requester.state.writingKey, publisherState.writingKey,
-        await requesterState.getCurrentTxv(), 'json'
+        await requesterState.getIndexerSequenceState(), 'json'
     );
     const request = await buildRequest();
     const normalized = normalizeMessageByOperationType(request, config);

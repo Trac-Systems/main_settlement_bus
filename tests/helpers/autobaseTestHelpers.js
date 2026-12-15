@@ -12,7 +12,6 @@ import Hypercore from 'hypercore';
 import {
     ACK_INTERVAL,
     AUTOBASE_VALUE_ENCODING,
-    EntryType,
     HYPERBEE_KEY_ENCODING,
     HYPERBEE_VALUE_ENCODING,
     TRAC_NAMESPACE
@@ -339,14 +338,6 @@ export function deriveIndexerSequenceState(base) {
         .filter(key => key && key.length > 0);
     const concatenated = buffers.length > 0 ? b4a.concat(buffers) : b4a.alloc(0);
     return tracCryptoApi.hash.blake3(concatenated);
-}
-
-// Development apply fixtures use a separate Autobase view and activate epoch TXV at genesis.
-export async function deriveTxv(base) {
-    const pointer = await base.view.get(EntryType.EPOCH_CURRENT);
-    if (!pointer) return deriveIndexerSequenceState(base);
-    const epoch = pointer.value.readBigUInt64BE(0);
-    return (await base.view.get(EntryType.EPOCH + epoch)).value;
 }
 
 let osModule;

@@ -146,11 +146,6 @@ export class Config {
         return this.#config.networkId
     }
 
-    /** First epoch using epoch hashes for TXV. This consensus rule is fixed by the network preset. */
-    get txvActivationEpoch() {
-        return this.#config.txvActivationEpoch
-    }
-
     get host() {
         if (this.#isOverriden('host')) return this.#options.host
         return this.#config.host

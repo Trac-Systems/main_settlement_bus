@@ -15,7 +15,6 @@ function createStateConfig(overrides = {}) {
         addressPrefix: 'trac',
         addressLength: addressApi.size('trac'),
         bootstrap: randomBuffer(WRITER_BYTE_LENGTH),
-        txvActivationEpoch: 0n,
         maxWritersForAdminIndexerConnection: 2,
         ...overrides
     };

@@ -13,7 +13,6 @@ import adminEntryUtils from '../utils/adminEntry.js';
 import nodeEntryUtils from '../utils/nodeEntry.js';
 import lengthEntryUtils from '../utils/lengthEntry.js';
 import transactionUtils from '../utils/transaction.js';
-import { readTxvs } from '../utils/transactionValidity.js';
 import remote from 'hypercore/lib/fully-remote-proof.js';
 import { decodeVersionedConsensusConfig } from '../../../utils/consensusConfig.js';
 import { readEpochAppenderSelectionContext, readEpochAppendOutcome } from '../../consensus/epochAppenderSelection/epochAppenderSelectionLedgerReader.js';
@@ -652,23 +651,6 @@ export const stateApi = baseState => class extends baseState {
             throw new Error('Proof of publication verification failed');
         }
         return { proof };
-    }
-
-    /**
-     * Gets the reference accepted for signing and broadcasting a new transaction.
-     * Uses the indexer sequence until the signed view reaches the activation epoch.
-     *
-     * @returns {Promise<Buffer>} Current 32-byte TXV.
-     * @throws {Error} If the signed epoch or its hash cannot be read.
-     */
-    async getCurrentTxv() {
-        const view = this._base.view.checkout(this.getSignedLength());
-        try {
-            const [current] = await readTxvs(view, this._txvActivationEpoch, () => this.getIndexerSequenceState());
-            return current;
-        } finally {
-            await view.close();
-        }
     }
 
     /**

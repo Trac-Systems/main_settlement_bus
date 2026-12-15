@@ -17,7 +17,6 @@ async function runStateTests() {
     await import('./utils/lengthEntry.test.js');
     await import('./utils/roles.test.js');
     await import('./utils/epochProof.test.js');
-    await import('./utils/transactionValidity.test.js');
     await import('./ConfirmationWatch.test.js');
     await import('./mockConsensusState.test.js');
     await import('./contracts/htlc/lockAuthorization.test.js');

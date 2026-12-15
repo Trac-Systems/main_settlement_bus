@@ -1,6 +1,6 @@
 import EventEmitter from 'bare-events';
 import b4a from 'b4a';
-import { handleConfirmedLength, handleTxv, handleTxHashes, handleFetchBulkTxPayloads, handleCurrentEpoch, handleConsensusConfig } from '../../rpc/handlers.js';
+import { handleConfirmedLength, handleTxHashes, handleFetchBulkTxPayloads, handleCurrentEpoch, handleConsensusConfig } from '../../rpc/handlers.js';
 
 // Keep the supplied State's reads intact. Only MSB startup, networking and resource ownership
 // are replaced, so integration tests can use the State owned by their consensus network.
@@ -19,7 +19,6 @@ export async function createEpochReadApi(t, state, config = {}) {
         getEpochProof(hash) { return state.getEpochProof(hash); }
         confirmedTransactionsBetween(start, end) { return state.confirmedTransactionsBetween(start, end); }
         getCurrentEpoch() { return state.getCurrentEpoch(); }
-        getCurrentTxv() { return state.getCurrentTxv(); }
         getCurrentEpochUnsigned() { return state.getCurrentEpochUnsigned(); }
         getSignedConsensusConfig() { return state.getSignedConsensusConfig(); }
         getUnsignedConsensusConfig() { return state.getUnsignedConsensusConfig(); }
@@ -55,7 +54,6 @@ export function callEpochRpc(msbInstance, url, body) {
         req.headers = { host: 'localhost' };
         const readHandlers = {
             '/v1/confirmed-length': handleConfirmedLength,
-            '/v1/txv': handleTxv,
             '/v1/current-epoch': handleCurrentEpoch,
             '/v1/consensus-config': handleConsensusConfig,
         };

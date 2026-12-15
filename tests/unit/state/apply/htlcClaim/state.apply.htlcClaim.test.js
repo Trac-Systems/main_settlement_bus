@@ -11,9 +11,9 @@ import * as escrowEntryUtils from '../../../../../src/core/state/utils/escrowEnt
 import nodeEntryUtils from '../../../../../src/core/state/utils/nodeEntry.js';
 import {$TNK, toBalance} from '../../../../../src/core/state/utils/balance.js';
 import {BALANCE_BYTE_LENGTH, EntryType, OperationType} from '../../../../../src/utils/constants.js';
-import {bigIntToBuffer, createMessage, ZERO_WK} from '../../../../../src/utils/buffer.js';
+import {bigIntToBuffer, createMessage, uint64ToBuffer, ZERO_WK} from '../../../../../src/utils/buffer.js';
 import nodeRoleUtils from '../../../../../src/core/state/utils/roles.js';
-import {deriveIndexerSequenceState, deriveTxv, eventFlush} from '../../../../helpers/autobaseTestHelpers.js';
+import {deriveIndexerSequenceState, eventFlush} from '../../../../helpers/autobaseTestHelpers.js';
 import {config} from '../../../../helpers/config.js';
 import {applyWithEntryOverrides} from '../setGenesisEpoch/setGenesisEpochScenarioHelpers.js';
 import {initializeBalances, whitelistAddress} from '../common/commonScenarioHelper.js';
@@ -21,7 +21,6 @@ import {promotePeerToWriter} from '../addWriter/addWriterScenarioHelpers.js';
 import {DEFAULT_INITIAL_BALANCE} from '../transfer/transferScenarioHelpers.js';
 import {
     appendHtlcLock,
-    htlcEpochEntries,
     appendHtlcLockBatch,
     buildHtlcLockPayload,
     decodeHtlcLockPayload,
@@ -40,7 +39,7 @@ async function buildClaimPayload(context, lockPayload, {
     txValidity = null,
 } = {}) {
     const lockId = decodeHtlcLockPayload(lockPayload).hlo.tx;
-    txValidity ??= await deriveTxv(context.htlcLockScenario.validatorPeer.base);
+    txValidity ??= await deriveIndexerSequenceState(context.htlcLockScenario.validatorPeer.base);
     const partial = await applyStateMessageFactory(wallet, config)
         .buildPartialHtlcClaimOperationMessage(wallet.address, txValidity, lockId, preimage);
     const complete = await applyStateMessageFactory(validatorWallet, config)
@@ -285,13 +284,13 @@ test('State.apply HTLC_CLAIM stops at the refund epoch', async t => {
     const {validatorPeer, claimantPeer} = context.htlcLockScenario;
     const lockPayload = await buildHtlcLockPayload(context);
     await appendHtlcLock(context, lockPayload);
+    const claimPayload = await buildClaimPayload(context, lockPayload);
     const refundEpoch = decodeHtlcLockPayload(lockPayload).hlo.re;
-    const claimPayload = await buildClaimPayload(context, lockPayload, {txValidity: tracCryptoApi.hash.sha256(refundEpoch)});
 
     await applyWithEntryOverrides(
         context,
         claimPayload,
-        htlcEpochEntries(refundEpoch)
+        new Map([[EntryType.EPOCH_CURRENT, uint64ToBuffer(refundEpoch.readBigUInt64BE(0))]])
     );
 
     t.is((await readLockState(validatorPeer.base, lockPayload)).escrow.status, escrowEntryUtils.Status.PENDING);
@@ -460,7 +459,7 @@ test('State.apply HTLC_CLAIM rejects stale transaction validity and invalid epoc
     const lockPayload = await buildHtlcLockPayload(context);
     await appendHtlcLock(context, lockPayload);
     const staleClaim = await buildClaimPayload(context, lockPayload, {txValidity: b4a.alloc(32, 0x7f)});
-    const invalidEpochClaim = await buildClaimPayload(context, lockPayload, {txValidity: await deriveIndexerSequenceState(validatorPeer.base)});
+    const invalidEpochClaim = await buildClaimPayload(context, lockPayload);
 
     await appendHtlcLock(context, staleClaim);
     await applyWithEntryOverrides(context, invalidEpochClaim, new Map([[EntryType.EPOCH_CURRENT, null]]));

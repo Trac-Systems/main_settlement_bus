@@ -123,7 +123,13 @@ export const handleApplyAddWriterOperation = baseState => class extends baseStat
         };
 
         // verify tx validity - prevent deferred execution attack
-        if (!await this._isTxvValidApply(op.rao.txv, batch, base)) {
+        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
+        if (indexersSequenceState === null) {
+            this._safeLogApply(OperationType.ADD_WRITER, "Indexer sequence state is invalid.", node.from.key)
+            return Status.FAILURE;
+        };
+
+        if (!b4a.equals(op.rao.txv, indexersSequenceState)) {
             this._safeLogApply(OperationType.ADD_WRITER, "Transaction was not executed.", node.from.key)
             return Status.FAILURE;
         };

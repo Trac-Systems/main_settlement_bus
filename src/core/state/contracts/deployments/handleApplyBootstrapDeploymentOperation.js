@@ -124,7 +124,13 @@ export const handleApplyBootstrapDeploymentOperation = baseState => class extend
         };
 
         // verify tx validity - prevent deferred execution attack
-        if (!await this._isTxvValidApply(op.bdo.txv, batch, base)) {
+        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
+        if (indexersSequenceState === null) {
+            this._safeLogApply(OperationType.BOOTSTRAP_DEPLOYMENT, "Indexer sequence state is invalid.", node.from.key)
+            return Status.FAILURE;
+        };
+
+        if (!b4a.equals(op.bdo.txv, indexersSequenceState)) {
             this._safeLogApply(OperationType.BOOTSTRAP_DEPLOYMENT, "Transaction was not executed.", node.from.key)
             return Status.FAILURE;
         };

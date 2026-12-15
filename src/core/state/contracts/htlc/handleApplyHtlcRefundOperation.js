@@ -104,7 +104,8 @@ export const handleApplyHtlcRefundOperation = baseState => class extends baseSta
             return Status.FAILURE;
         }
 
-        if (!await this._isTxvValidApply(op.hro.txv, batch, base)) {
+        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
+        if (indexersSequenceState === null || !b4a.equals(op.hro.txv, indexersSequenceState)) {
             this._safeLogApply(OperationType.HTLC_REFUND, "Transaction was not executed.", node.from.key);
             return Status.FAILURE;
         }

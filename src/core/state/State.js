@@ -3,7 +3,6 @@ import Autobase from 'autobase';
 import Hyperbee from 'hyperbee';
 import { ACK_INTERVAL, AUTOBASE_VALUE_ENCODING, EventType, HYPERBEE_KEY_ENCODING, HYPERBEE_VALUE_ENCODING, TRAC_NAMESPACE } from '../../utils/constants.js';
 import { sleep } from '../../utils/helpers.js';
-import { uint64ToBuffer } from '../../utils/buffer.js';
 import StateValidationSchema from './validators/StateValidationSchema.js';
 import PQueue from 'p-queue';
 import { StateEventQueue } from './StateEventQueue.js';
@@ -65,7 +64,6 @@ class State extends StateBase {
     _store;
     _writingKey;
     _config
-    _txvActivationEpoch;
     _wallet
     _stateValidationSchema;
     _activeWriterCountCache = new Map();
@@ -82,7 +80,6 @@ class State extends StateBase {
         super();
 
         this._config = config
-        this._txvActivationEpoch = uint64ToBuffer(config.txvActivationEpoch);
         this._wallet = wallet
         this._store = store;
 
