@@ -72,9 +72,9 @@ class Network extends ReadyResource {
             [CustomEventType.CONSENSUS_PEER_BAN_REQUESTED, this.#onConsensusPeerBanRequested],
             [CustomEventType.IS_INDEXER, this.#onIndexerPromotion],
             [CustomEventType.UNWRITABLE, this.#onUnwritable],
-            [CustomEventType.IS_INDEXER, this.#onLocalIndexerPromotion],
             [CustomEventType.IS_NON_INDEXER, this.#onIndexerDemotion],
-            [CustomEventType.GENESIS_EPOCH_CREATED, this.#onGenesisEpochCreated],
+            [CustomEventType.LOCAL_INDEXER_UPDATE, () => this.#onLocalIndexerUpdate()],
+            [CustomEventType.GENESIS_EPOCH_CREATED, () => this.#onLocalIndexerUpdate(true)],
         ];
     }
 
@@ -179,11 +179,7 @@ class Network extends ReadyResource {
         this.#swarm.flush();
         this.validatorObserverService.start();
 
-        if (this.#state.isIndexer()) {
-            if (await this.#state.getCurrentEpoch() !== null) {
-                this.#epochCoordinatorService.start();
-            }
-        }
+        await this.#reconcileEpochCoordinator();
     }
 
     async _close() {
@@ -244,31 +240,35 @@ class Network extends ReadyResource {
         this.disconnectValidatorPeer(publicKey, 'peer became unwritable');
     };
 
-    #onLocalIndexerPromotion = async bufferAddress => {
-        const address = tracCryptoApi.address.encode(this.#config.addressPrefix, bufferAddress);
-        if (address === this.#wallet.address) {
-            if (await this.#state.getCurrentEpoch() !== null) {
-                this.#epochCoordinatorService.start();
-            }
-        }
-    };
-
     #onIndexerDemotion = async bufferAddress => {
         const address = tracCryptoApi.address.encode(this.#config.addressPrefix, bufferAddress);
-        if (address === this.#wallet.address) {
-            await this.#epochCoordinatorService.stop();
-        } else {
-            this.#indexerConnectionManager.remove(bufferAddress);
-            const indexerCount = await this.#state.indexerCount();
-            this.#indexerConnectionManager.setMax(indexerCount - 1);
-        }
+        if (address === this.#wallet.address) return;
+        this.#indexerConnectionManager.remove(bufferAddress);
+        const indexerCount = await this.#state.indexerCount();
+        this.#indexerConnectionManager.setMax(indexerCount - 1);
     };
 
-    #onGenesisEpochCreated = () => {
-        if (this.#state.isIndexer()) {
-            this.#epochCoordinatorService.start();
+    #onLocalIndexerUpdate(genesisCreated = false) {
+        this.#reconcileEpochCoordinator(genesisCreated).catch(error => {
+            if (!this.#closing) this.#logger.error(`[Network] Failed to reconcile epoch coordinator: ${error.message}`);
+        });
+    }
+
+    // Apply events can precede local membership or be skipped entirely by fast-forward.
+    async #reconcileEpochCoordinator(genesisCreated = false) {
+        if (this.closing || this.closed) return;
+        const coordinator = this.#epochCoordinatorService;
+        if (!this.#state.isIndexer()) {
+            if (coordinator.coordinationEnabled) await coordinator.stop(false);
+            return;
         }
-    };
+        if (coordinator.coordinationEnabled) return;
+        if (!genesisCreated && await this.#state.getCurrentEpoch() === null) return;
+
+        // The role, lifecycle or scheduler may have changed during the signed read.
+        if (this.closing || !this.#state.isIndexer() || coordinator.coordinationEnabled) return;
+        await coordinator.start();
+    }
 
     #attachConnectionListener() {
         this.#swarm.prependListener('connection', async (connection) => {
