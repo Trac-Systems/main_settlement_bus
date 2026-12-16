@@ -1,4 +1,4 @@
-// Tests for scripts/core-coupler-fix (install-time core-coupler 2.0.0 bounded-wait patch).
+// Tests for scripts/core-coupler-fix (install-time core-coupler 2.0.0 patch: v1 bounded wait, v2 closed sessions leave).
 // Run: node --expose-gc --test tests/core-coupler-fix.test.mjs
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -7,6 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { fileURLToPath } from 'node:url'
 import {
     applyPatchSet, unapplyPatchSet, sha256Hex, run, findCouplerCopies, loadPatchSets
@@ -22,12 +23,15 @@ function installedOriginal() {
     const file = path.join(path.dirname(require.resolve('core-coupler/package.json')), 'index.js')
     let text = fs.readFileSync(file, 'utf8')
     if (sha256Hex(text) === SET.patchedSha256) text = unapplyPatchSet(text, SET)
+    for (const prev of SET.previous) if (sha256Hex(text) === prev.patchedSha256) text = unapplyPatchSet(text, prev)
     assert.equal(sha256Hex(text), SET.originalSha256, 'installed core-coupler is neither the original nor our patched 2.0.0')
     return text
 }
 
 const ORIGINAL = installedOriginal()
 const PATCHED = applyPatchSet(ORIGINAL, SET)
+const V1 = SET.previous.find((p) => p.label === 'v1')
+const PATCHED_V1 = applyPatchSet(ORIGINAL, V1)
 const SAFETY_CATCH = path.dirname(require.resolve('safety-catch/package.json'))
 
 function tmpdir(t) {
@@ -70,12 +74,18 @@ function collect() {
     return { lines, log: (l) => lines.push(l), warn: (l) => lines.push(l) }
 }
 
-test('patch set: exact original text, 3 edits, reversible, marker present', async () => {
+test('patch set: exact original text, v2 = v1 + 2 edits, both reversible, markers present', async () => {
     const sets = await loadPatchSets()
     assert.equal(sets.get('2.0.0'), SET)
+    assert.equal(SET.label, 'v2')
+    assert.equal(SET.edits.length, 5)
+    assert.deepEqual(SET.edits.slice(0, 3), V1.edits)
     assert.equal(sha256Hex(PATCHED), SET.patchedSha256)
     assert.equal(unapplyPatchSet(PATCHED, SET), ORIGINAL)
+    assert.equal(sha256Hex(PATCHED_V1), V1.patchedSha256)
+    assert.equal(unapplyPatchSet(PATCHED_V1, V1), ORIGINAL)
     assert.ok(PATCHED.includes('OPENMAYHEM-COUPLERFIX v1'))
+    assert.ok(PATCHED.includes('OPENMAYHEM-COUPLERFIX v2'))
     assert.equal(PATCHED.split('fullyOpened()').length - 1, 1, 'only the helper calls fullyOpened()')
     assert.throws(() => applyPatchSet(PATCHED, SET), /exactly once/)
 })
@@ -117,6 +127,37 @@ test('apply: a different revision of this fix is named as such and refused', asy
     assert.equal(res.ok, false)
     assert.ok(c.lines.some((l) => l.includes('different core-coupler-fix revision')))
     assert.equal(fs.readFileSync(f.hoisted, 'utf8'), other)
+})
+
+test('apply: copies with the earlier revision v1 are upgraded to v2 (exact undo + redo), then idempotent', async (t) => {
+    const f = fixtureTree(t, { hoisted: PATCHED_V1 })
+    const c = collect()
+    const res = await run({ packageDir: f.dir, ...c })
+    assert.equal(res.ok, true, c.lines.join('\n'))
+    assert.deepEqual(res.results.map((r) => r.state), ['patched', 'patched'])
+    assert.ok(c.lines.some((l) => l.includes('upgraded from v1')))
+    assert.equal(fs.readFileSync(f.hoisted, 'utf8'), PATCHED)
+    assert.equal(fs.readFileSync(f.nested, 'utf8'), PATCHED)
+    assert.equal((await run({ packageDir: f.dir, check: true, log: quietLog, warn: quietLog })).ok, true)
+})
+
+test('apply: --check names a copy that still has v1 and writes nothing', async (t) => {
+    const f = fixtureTree(t, { hoisted: PATCHED_V1, nested: PATCHED })
+    const c = collect()
+    const res = await run({ packageDir: f.dir, check: true, ...c })
+    assert.equal(res.ok, false)
+    assert.ok(c.lines.some((l) => l.includes('NOT patched to v2') && l.includes('earlier revision v1')))
+    assert.equal(fs.readFileSync(f.hoisted, 'utf8'), PATCHED_V1)
+})
+
+test('apply: a changed v1 copy is not mistaken for v1 and is refused', async (t) => {
+    const changedV1 = PATCHED_V1.replace('COUPLERFIX_OPEN_WAIT_MS = 10000', 'COUPLERFIX_OPEN_WAIT_MS = 10001')
+    const f = fixtureTree(t, { hoisted: changedV1 })
+    const c = collect()
+    const res = await run({ packageDir: f.dir, ...c })
+    assert.equal(res.ok, false)
+    assert.ok(c.lines.some((l) => l.includes('different core-coupler-fix revision')))
+    assert.equal(fs.readFileSync(f.hoisted, 'utf8'), changedV1)
 })
 
 test('apply: other core-coupler version warns and is left alone', async (t) => {
@@ -339,4 +380,134 @@ test('patched: a held core is released after the bound (GC); upstream keeps it',
     assert.equal(refs.patched.deref(), undefined, 'patched build released the core')
     assert.notEqual(refs.upstream.deref(), undefined, 'upstream still holds the core (the leak)')
     assert.equal(keep.length, 2)
+})
+
+// ---- v2: closed sessions leave `coupled` (Autobase closes a writer's session without coupler.remove) ----
+
+// a Hypercore session as far as CoreCoupler sees it: discoveryKey, `closed`, and a 'close' event when it closes
+class FakeSession extends EventEmitter {
+    constructor() {
+        super()
+        this.discoveryKey = Buffer.alloc(32, coreSeq++ & 255)
+        this.closed = false
+        this.payload = Buffer.alloc(64 * 1024)
+    }
+    close() {
+        if (this.closed) return
+        this.closed = true
+        this.emit('close')
+    }
+}
+
+const BUILDS = [['upstream', ORIGINAL], ['v1', PATCHED_V1], ['v2', PATCHED]]
+
+test('closed session: v2 drops it from coupled when it closes; upstream and v1 keep it', async (t) => {
+    for (const [label, text] of BUILDS) {
+        const s = setup(t, text)
+        const core = new FakeSession()
+        s.coupler.add(core)
+        assert.equal(s.coupler.coupled.size, 1, label)
+        core.close()
+        assert.equal(s.coupler.coupled.size, label === 'v2' ? 0 : 1, label)
+        assert.equal(core.listenerCount('close'), 0, label + ': no listener left behind')
+    }
+})
+
+test('v2: add() ignores a session that is already closed (upstream adds it)', async (t) => {
+    for (const [label, text] of BUILDS) {
+        const s = setup(t, text)
+        const core = new FakeSession()
+        core.close()
+        s.coupler.add(core)
+        assert.equal(s.coupler.coupled.size, label === 'v2' ? 0 : 1, label)
+    }
+})
+
+test('v2: remove() and destroy() detach the close listener; add twice / re-add attaches exactly one', async (t) => {
+    const s = setup(t, PATCHED)
+    const a = new FakeSession()
+    const b = new FakeSession()
+    s.coupler.add(a)
+    s.coupler.add(a)
+    assert.equal(a.listenerCount('close'), 1)
+    s.coupler.remove(a)
+    assert.equal(a.listenerCount('close'), 0)
+    assert.equal(s.coupler.coupled.size, 0)
+    s.coupler.add(a)
+    assert.equal(a.listenerCount('close'), 1)
+    s.coupler.add(b)
+    s.coupler.destroy()
+    assert.equal(a.listenerCount('close'), 0)
+    assert.equal(b.listenerCount('close'), 0)
+    assert.equal(s.coupler.coupled.size, 2, 'destroy() leaves the Set as upstream does')
+    a.close() // after destroy nothing reacts any more
+    assert.equal(s.coupler.coupled.size, 2)
+})
+
+test('Autobase-like writer churn (close + reopen x200): upstream and v1 keep 200 closed sessions, v2 keeps none', async (t) => {
+    for (const [label, text] of BUILDS) {
+        const s = setup(t, text)
+        let session = new FakeSession()
+        s.coupler.add(session)
+        for (let i = 0; i < 200; i++) {
+            session.close() // Writer._close() -> core.close(), no coupler.remove()
+            session = new FakeSession() // the reopened writer gets a new session
+            s.coupler.add(session) // Writer._updateCoupling() -> coupler.add()
+        }
+        const closed = [...s.coupler.coupled].filter((c) => c.closed).length
+        assert.equal(closed, label === 'v2' ? 0 : 200, label)
+        assert.equal(s.coupler.coupled.size, label === 'v2' ? 1 : 201, label)
+        assert.ok(s.coupler.coupled.has(session), label + ': the open session stays coupled')
+    }
+})
+
+test('decisions for open sessions are unchanged; only a closed session stops triggering a wakeup', async (t) => {
+    for (const [label, text] of BUILDS) {
+        const s = setup(t, text)
+        s.muxer.getLastChannel({ id: s.target.discoveryKey }).open()
+        const open = new FakeSession()
+        const missing = new FakeSession()
+        const gone = new FakeSession()
+        for (const c of [open, missing, gone]) s.coupler.add(c)
+        s.muxer.channel(open, new FakeChannel()).open()
+        gone.close() // its channel closed with it: upstream counts it as "peer lacks it"
+        await s.coupler.update(s.stream)
+        assert.equal(s.wakeups.length, 1, label)
+        assert.deepEqual(s.wakeups[0].cores, label === 'v2' ? [missing] : [missing, gone], label)
+    }
+})
+
+test('v2: no wakeup at all when the only core the peer lacks is a closed session (upstream wakes for it)', async (t) => {
+    for (const [label, text] of BUILDS) {
+        const s = setup(t, text)
+        s.muxer.getLastChannel({ id: s.target.discoveryKey }).open()
+        const open = new FakeSession()
+        const gone = new FakeSession()
+        s.coupler.add(open)
+        s.coupler.add(gone)
+        s.muxer.channel(open, new FakeChannel()).open()
+        gone.close()
+        await s.coupler.update(s.stream)
+        assert.equal(s.wakeups.length, label === 'v2' ? 0 : 1, label)
+    }
+})
+
+test('v2: a closed session is released (GC); upstream and v1 keep it in coupled', { timeout: 30000 }, async (t) => {
+    if (typeof global.gc !== 'function') return t.skip('needs node --expose-gc')
+    const refs = {}
+    const keep = []
+    for (const [label, text] of BUILDS) {
+        const s = setup(t, text)
+        keep.push(s)
+        let core = new FakeSession()
+        refs[label] = new WeakRef(core)
+        s.coupler.add(core)
+        core.close()
+        core = null
+    }
+    for (let i = 0; i < 5; i++) { global.gc(); await tick() }
+    assert.equal(refs.v2.deref(), undefined, 'v2 released the closed session')
+    assert.notEqual(refs.upstream.deref(), undefined, 'upstream still holds it (the leak)')
+    assert.notEqual(refs.v1.deref(), undefined, 'v1 still holds it (fix 1 alone does not cover this)')
+    assert.equal(keep.length, 3)
 })
