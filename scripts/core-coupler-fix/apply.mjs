@@ -3,8 +3,9 @@
 //
 // Why: core-coupler 2.0.0 (used by Autobase) awaits protomux `channel.fullyOpened()`, which never settles while a
 // channel is half-open. Each such wait keeps a closed Hypercore session and its buffers alive until the connection
-// closes (CrossDEX readers: hundreds of held sessions, ~150 MB/h growth). The patch bounds that wait to 10 s; see
-// core-coupler-2.0.0.mjs. It only decides whether Autobase sends a wakeup announce (a hint). No wire-format change:
+// closes (CrossDEX readers: hundreds of held sessions, ~150 MB/h growth). The patch bounds that wait to 10 s (v1) and
+// drops a coupled session from the coupler when it closes (v2: Autobase never removes the sessions of writers it closes);
+// see core-coupler-2.0.0.mjs. It only decides whether Autobase sends a wakeup announce (a hint). No wire-format change:
 // patched and unpatched nodes interoperate.
 //
 // What this script does: finds every core-coupler copy this package loads (its own resolution plus the copies that
@@ -12,6 +13,8 @@
 //   - supported version, original hash    -> patches (each original text exactly once), checks the result hash,
 //                                            writes atomically (tmp + rename);
 //   - supported version, patched hash     -> "already patched" (idempotent; safe when trac-msb and trac-peer both run it);
+//   - supported version, an EARLIER revision of this fix (listed in the patch set's `previous`, hash-exact)
+//                                          -> undoes that revision, checks the original hash, applies this revision;
 //   - supported version, any other content -> exit 1 with a clear message (nothing is written for that copy);
 //   - unsupported version                  -> loud warning, no change.
 // trac-msb and trac-peer must ship this folder byte-identical (same revision), or they refuse each other's result.
@@ -122,18 +125,21 @@ export async function run({ packageDir, check = false, quiet = false, log = cons
         // keep the inspected text: patching must not re-read the file, a parallel run may have replaced it meanwhile
         const text = fs.readFileSync(file, 'utf8')
         const hash = sha256Hex(text)
+        const previous = (set.previous || []).find((p) => p.patchedSha256 === hash) || null
         let state = 'mismatch'
         if (hash === set.patchedSha256) state = 'patched'
         else if (hash === set.originalSha256) state = 'original'
+        else if (previous !== null) state = 'previous-revision'
         else if (text.includes(MARKER)) state = 'other-couplerfix-revision'
         const result = { ...copy, version, file: set.file, supported: true, state, sha256: hash }
+        if (previous !== null) result.previous = previous.label
         results.push(result)
 
         if (state === 'patched') {
             if (!quiet) log(tag + ' ' + where + ': already patched ' + set.label + ' (sha256 ' + hash + ')')
             continue
         }
-        if (state !== 'original') {
+        if (state !== 'original' && state !== 'previous-revision') {
             const other = state === 'other-couplerfix-revision' ? ', patched by a different core-coupler-fix revision' : ''
             warn(tag + ' ERROR: ' + where + ' has unexpected ' + set.file + ' content (sha256 ' + hash + other +
                 '; expected original ' + set.originalSha256 + ' or patched ' + set.label + ' ' + set.patchedSha256 + '). Refusing to patch.')
@@ -141,14 +147,20 @@ export async function run({ packageDir, check = false, quiet = false, log = cons
             continue
         }
         if (check) {
-            warn(tag + ' ' + where + ': NOT patched to ' + set.label)
+            const has = previous !== null ? ' (has the earlier revision ' + previous.label + ')' : ''
+            warn(tag + ' ' + where + ': NOT patched to ' + set.label + has)
             failed = true
             continue
         }
 
         let patched
         try {
-            patched = applyPatchSet(text, set)
+            let original = text
+            if (previous !== null) {
+                original = unapplyPatchSet(text, previous)
+                if (sha256Hex(original) !== set.originalSha256) throw new Error('undoing ' + previous.label + ' did not give the original')
+            }
+            patched = applyPatchSet(original, set)
             if (sha256Hex(patched) !== set.patchedSha256) throw new Error('patched result has an unexpected hash')
         } catch (err) {
             warn(tag + ' ERROR: ' + where + ': ' + err.message + '; nothing written')
@@ -161,7 +173,8 @@ export async function run({ packageDir, check = false, quiet = false, log = cons
         fs.renameSync(tmp, file)
         result.state = 'patched'
         result.sha256 = set.patchedSha256
-        log(tag + ' ' + where + ': PATCHED ' + set.label + ' (sha256 ' + set.patchedSha256 + ')')
+        const from = previous !== null ? ' (upgraded from ' + previous.label + ')' : ''
+        log(tag + ' ' + where + ': PATCHED ' + set.label + from + ' (sha256 ' + set.patchedSha256 + ')')
     }
     return { ok: !failed, results }
 }
