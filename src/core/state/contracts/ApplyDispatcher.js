@@ -32,7 +32,7 @@ export const applyDispatcher = baseState => class extends baseState {
         const batchInvoker = nodes[0].from.key;
 
         if (nodes.length > BATCH_SIZE) {
-            await this._validatorPenaltyApply(batchInvoker, batch, base, OVERSIZED_BATCH_PENALTY_MULTIPLIER);
+            await this._validatorPenaltyApply(batchInvoker, batch, base, OVERSIZED_BATCH_PENALTY_MULTIPLIER, postApplyEvents);
             return;
         }
 
@@ -76,9 +76,14 @@ export const applyDispatcher = baseState => class extends baseState {
             }
         }
         if (invalidOperations > 0) {
-            await this._validatorPenaltyApply(batchInvoker, batch, base, invalidOperations);
+            await this._validatorPenaltyApply(batchInvoker, batch, base, invalidOperations, postApplyEvents);
             this._safeLogApply(`Applied with ${invalidOperations} invalid operations.`)
         }
+    }
+
+    async _validatorPenaltyApply(writingKey, batch, base, invalidOperations, postApplyEvents) {
+        const result = await this._prepareValidatorPenalty(writingKey, batch, invalidOperations);
+        return this._applyPreparedOperation(result, 'ValidatorPenalty', writingKey, batch, base, postApplyEvents);
     }
 
     async _applyPreparedOperation(result, type, writingKey, batch, base, postApplyEvents) {

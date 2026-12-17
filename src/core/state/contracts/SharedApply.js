@@ -10,6 +10,7 @@ import nodeRoleUtils from '../utils/roles.js';
 import lengthEntryUtils from '../utils/lengthEntry.js';
 import { BALANCE_FEE, BALANCE_TO_STAKE, BALANCE_ZERO, toBalance, toTerm } from '../utils/balance.js';
 import { Status } from '../utils/transaction.js';
+import { ChangeType, putChange } from './ApplyChanges.js';
 
 /**
  * @typedef {object} PreparedOperation
@@ -272,139 +273,104 @@ export const sharedApply = baseState => class extends baseState {
 
     }
 
-    async _validatorPenaltyApply(writingKeyBuffer, batch, base, invalidOperations) {
+    /** @returns {Promise<PreparedOperation>} */
+    async _prepareValidatorPenalty(writingKeyBuffer, batch, invalidOperations) {
         const adminEntryBuffer = await this._getEntryApply(EntryType.ADMIN, batch);
         if (adminEntryBuffer === null) {
-            this._safeLogApply("ValidatorPenalty", "Admin entry not found", writingKeyBuffer);
-            return;
+            return this._failApply("Admin entry not found");
         }
         const adminEntry = adminEntryUtils.decode(adminEntryBuffer, this._config.addressPrefix);
         if (adminEntry === null) {
-            this._safeLogApply("ValidatorPenalty", "Failed to decode admin entry", writingKeyBuffer);
-            return;
+            return this._failApply("Failed to decode admin entry");
         }
 
         if (b4a.equals(adminEntry.wk, writingKeyBuffer)) {
-            this._safeLogApply("ValidatorPenalty", "Admin cannot be penalized", writingKeyBuffer);
-            return;
+            return this._ignoreApply("Admin cannot be penalized");
         }
 
-        // In theory, none of the negative cases in the if-statements should occur. They are added only for safety reasons.
         const validatorWk = writingKeyBuffer.toString('hex');
 
         const validatorAddressBuffer = await this._getRegisteredWriterKeyApply(batch, validatorWk);
         if (validatorAddressBuffer === null) {
-            this._safeLogApply("ValidatorPenalty", `No validator found for writing key: ${validatorWk}`, writingKeyBuffer);
-            return;
+            return this._failApply(`No validator found for writing key: ${validatorWk}`);
         }
 
         const validatorAddressString = addressUtils.bufferToAddress(validatorAddressBuffer, this._config.addressPrefix);
         if (validatorAddressString === null) {
-            this._safeLogApply("ValidatorPenalty", `Invalid validator address: ${validatorAddressString}`, writingKeyBuffer);
-            return;
+            return this._failApply(`Invalid validator address: ${validatorAddressString}`);
         }
 
         const validatorPublicKey = tracCryptoApi.address.decodeSafe(validatorAddressString);
         if (b4a.equals(validatorPublicKey, NULL_BUFFER)) {
-            this._safeLogApply("ValidatorPenalty", `Failed to decode validator public key: ${validatorAddressString}`, writingKeyBuffer);
-            return;
+            return this._failApply(`Failed to decode validator public key: ${validatorAddressString}`);
         }
 
         const validatorNodeEntryBuffer = await this._getEntryApply(validatorAddressString, batch);
         if (validatorNodeEntryBuffer === null) {
-            this._safeLogApply("ValidatorPenalty", `No node entry found for validator address: ${validatorAddressString}`, writingKeyBuffer);
-            return;
+            return this._failApply(`No node entry found for validator address: ${validatorAddressString}`);
         }
 
         const decodedValidatorNodeEntry = nodeEntryUtils.decode(validatorNodeEntryBuffer);
         if (decodedValidatorNodeEntry === null) {
-            this._safeLogApply("ValidatorPenalty", `Failed to decode validator node entry for address: ${validatorAddressString}`, writingKeyBuffer);
-            return;
+            return this._failApply(`Failed to decode validator node entry for address: ${validatorAddressString}`);
         }
 
         // The generic writer penalty must not change the consensus membership.
         if (decodedValidatorNodeEntry.isIndexer) {
-            this._safeLogApply("ValidatorPenalty", "Indexer cannot be penalized", writingKeyBuffer);
-            return;
+            return this._ignoreApply("Indexer cannot be penalized");
         }
 
         const stakedBalance = toBalance(decodedValidatorNodeEntry.stakedBalance);
 
         if (stakedBalance === null) {
-            this._safeLogApply("ValidatorPenalty", `Invalid staked balance for validator address: ${validatorAddressString}`, writingKeyBuffer);
-            return;
+            return this._failApply(`Invalid staked balance for validator address: ${validatorAddressString}`);
         }
 
         const penalty = BALANCE_FEE.mul(toTerm(BigInt(invalidOperations)));
 
         if (penalty === null) {
-            this._safeLogApply("ValidatorPenalty", `Failed to calculate penalty for validator address: ${validatorAddressString}`, writingKeyBuffer);
-            return;
+            return this._failApply(`Failed to calculate penalty for validator address: ${validatorAddressString}`);
         }
 
         const deductedStakedBalance = penalty.greaterThanOrEquals(stakedBalance) ? BALANCE_ZERO : stakedBalance.sub(penalty);
 
         if (deductedStakedBalance === null) {
-            this._safeLogApply("ValidatorPenalty", `Failed to subtract penalty from staked balance for validator address: ${validatorAddressString}`, writingKeyBuffer);
-            return;
+            return this._failApply(`Failed to subtract penalty from staked balance for validator address: ${validatorAddressString}`);
         }
 
+        // Return any stake left after the penalty to the writer's liquid balance.
+        let entry = validatorNodeEntryBuffer;
         if (deductedStakedBalance.greaterThan(BALANCE_ZERO)) {
-
             const currentBalance = toBalance(decodedValidatorNodeEntry.balance);
             if (currentBalance === null) {
-                this._safeLogApply("ValidatorPenalty", `Invalid balance for validator address: ${validatorAddressString}`, writingKeyBuffer);
-                return;
+                return this._failApply(`Invalid balance for validator address: ${validatorAddressString}`);
             }
 
             const newBalance = currentBalance.add(deductedStakedBalance);
             if (newBalance === null) {
-                this._safeLogApply("ValidatorPenalty", `Failed to add remaining staked balance to balance for validator address: ${validatorAddressString}`, writingKeyBuffer);
-                return;
+                return this._failApply(`Failed to add remaining staked balance to balance for validator address: ${validatorAddressString}`);
             }
 
-            const updatedNodeEntryWithBalance = newBalance.update(validatorNodeEntryBuffer);
-            if (updatedNodeEntryWithBalance === null) {
-                this._safeLogApply("ValidatorPenalty", `Failed to update node entry with new balance for validator address: ${validatorAddressString}`, writingKeyBuffer);
-                return;
+            entry = newBalance.update(entry);
+            if (!isBufferValid(entry, NODE_ENTRY_SIZE)) {
+                return this._failApply(`Failed to update node entry with new balance for validator address: ${validatorAddressString}`);
             }
-
-            const updatedNodeEntryWithAllBalances = nodeEntryUtils.setStakedBalance(updatedNodeEntryWithBalance, BALANCE_ZERO.value);
-            if (updatedNodeEntryWithAllBalances === null) {
-                this._safeLogApply("ValidatorPenalty", `Failed to update node entry with new staked balance for validator address: ${validatorAddressString}`, writingKeyBuffer);
-                return;
-            }
-
-            const downgradedNodeEntry = nodeEntryUtils.setRole(updatedNodeEntryWithAllBalances, nodeRoleUtils.NodeRole.WHITELISTED);
-
-            if (downgradedNodeEntry === null) {
-                this._safeLogApply("ValidatorPenalty", `Failed to downgrade validator to whitelisted for address: ${validatorAddressString}`, writingKeyBuffer);
-                return;
-            }
-
-            await base.removeWriter(writingKeyBuffer);
-            await batch.put(validatorAddressString, downgradedNodeEntry);
-
-            return;
-
-        } else {
-            const updatedNodeEntryZeroStakedBalance = nodeEntryUtils.setStakedBalance(validatorNodeEntryBuffer, BALANCE_ZERO.value);
-            if (updatedNodeEntryZeroStakedBalance === null) {
-                this._safeLogApply("ValidatorPenalty", `Failed to update node entry with new staked balance for validator address: ${validatorAddressString}`, writingKeyBuffer);
-                return;
-            }
-
-            const downgradedNodeEntry = nodeEntryUtils.setRole(updatedNodeEntryZeroStakedBalance, nodeRoleUtils.NodeRole.WHITELISTED);
-            if (downgradedNodeEntry === null) {
-                this._safeLogApply("ValidatorPenalty", `Failed to downgrade validator to whitelisted for address: ${validatorAddressString}`, writingKeyBuffer);
-                return;
-            }
-
-            await base.removeWriter(writingKeyBuffer);
-            await batch.put(validatorAddressString, downgradedNodeEntry);
-
-            return;
         }
+
+        const unstakedEntry = nodeEntryUtils.setStakedBalance(entry, BALANCE_ZERO.value);
+        if (!isBufferValid(unstakedEntry, NODE_ENTRY_SIZE)) {
+            return this._failApply(`Failed to update node entry with new staked balance for validator address: ${validatorAddressString}`);
+        }
+
+        const downgradedEntry = nodeEntryUtils.setRole(unstakedEntry, nodeRoleUtils.NodeRole.WHITELISTED);
+        if (!isBufferValid(downgradedEntry, NODE_ENTRY_SIZE)) {
+            return this._failApply(`Failed to downgrade validator to whitelisted for address: ${validatorAddressString}`);
+        }
+
+        return this._successApply([
+            { type: ChangeType.REMOVE_WRITER, key: writingKeyBuffer },
+            putChange(validatorAddressString, downgradedEntry)
+        ]);
     }
 
     async _applyGetLicenseCount(batch) {
