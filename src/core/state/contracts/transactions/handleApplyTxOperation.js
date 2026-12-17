@@ -1,65 +1,58 @@
 import b4a from 'b4a';
 import { OperationType } from '../../../../utils/constants.js';
 import tracCryptoApi from 'trac-crypto-api';
-import { createMessage, NULL_BUFFER } from '../../../../utils/buffer.js';
+import { createMessage, isBufferValid, NULL_BUFFER } from '../../../../utils/buffer.js';
 import addressUtils from '../../utils/address.js';
 import nodeEntryUtils from '../../utils/nodeEntry.js';
 import transactionUtils, { Status } from '../../utils/transaction.js';
 import { PERCENT_25, PERCENT_50, toBalance } from '../../utils/balance.js';
 import deploymentEntryUtils from '../../utils/deploymentEntry.js';
+import { putChange } from '../ApplyChanges.js';
 
 export const handleApplyTxOperation = baseState => class extends baseState {
 
+    /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
     async _handleApplyTxOperation(op, view, base, node, batch) {
         // ATTENTION: The sanitization should be done before ANY other check, otherwise we risk crashing
         if (!this._stateValidationSchema.validateTransactionOperation(op)) {
-            this._safeLogApply(OperationType.TX, "Contract schema validation failed.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Contract schema validation failed.");
+        }
         // reject transaction which is not complete
         if (!Object.hasOwn(op.txo, "vs") || !Object.hasOwn(op.txo, "va") || !Object.hasOwn(op.txo, "vn")) {
-            this._safeLogApply(OperationType.TX, "Operation is not complete.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Operation is not complete.");
+        }
         // reject if the validator signed their own transaction
         if (b4a.equals(op.address, op.txo.va)) {
-            this._safeLogApply(OperationType.TX, "Validator cannot sign its own transaction.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Validator cannot sign its own transaction.");
+        }
         // reject if the nonces are the same
         if (b4a.equals(op.txo.in, op.txo.vn)) {
-            this._safeLogApply(OperationType.TX, "Nonces should not be the same.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Nonces should not be the same.");
+        }
         // reject if the signatures are the same
         if (b4a.equals(op.txo.is, op.txo.vs)) {
-            this._safeLogApply(OperationType.TX, "Signatures should not be the same.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Signatures should not be the same.");
+        }
         // reject if the external bootstrap is the same as the network bootstrap
         if (b4a.equals(op.txo.bs, op.txo.mbs)) {
-            this._safeLogApply(OperationType.TX, "Network and external bootstrap cannot be the same.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Network and external bootstrap cannot be the same.");
+        }
 
         if (!b4a.equals(op.txo.mbs, this._config.bootstrap)) {
-            this._safeLogApply(OperationType.TX, "Declared MSB bootstrap is different than real MSB bootstrap.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Declared MSB bootstrap is different than real MSB bootstrap.");
+        }
 
         // validate invoker signature
         const requesterAddressBuffer = op.address;
         const requesterAddressString = addressUtils.bufferToAddress(requesterAddressBuffer, this._config.addressPrefix);
         if (requesterAddressString === null) {
-            this._safeLogApply(OperationType.TX, "Invalid requester address.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid requester address.");
+        }
 
         const requesterPublicKey = tracCryptoApi.address.decodeSafe(requesterAddressString);
         if (b4a.equals(requesterPublicKey, NULL_BUFFER)) {
-            this._safeLogApply(OperationType.TX, "Failed to decode requester public key.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to decode requester public key.");
+        }
 
         const requesterMessage = createMessage(
             this._config.networkId,
@@ -72,35 +65,30 @@ export const handleApplyTxOperation = baseState => class extends baseState {
             OperationType.TX
         );
         if (requesterMessage.length === 0) {
-            this._safeLogApply(OperationType.TX, "Invalid requester message.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid requester message.");
+        }
 
         const regeneratedTxHash = await tracCryptoApi.hash.blake3Safe(requesterMessage);
         if (!b4a.equals(regeneratedTxHash, op.txo.tx)) {
-            this._safeLogApply(OperationType.TX, "Message hash does not match the tx_hash.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Message hash does not match the tx_hash.");
+        }
 
         const isRequesterSignatureValid = tracCryptoApi.signature.verify(op.txo.is, op.txo.tx, requesterPublicKey); // tx contains already a nonce.
         if (!isRequesterSignatureValid) {
-            this._safeLogApply(OperationType.TX, "Failed to verify message signature.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to verify message signature.");
+        }
 
         //second signature
         const validatorAddressBuffer = op.txo.va;
         const validatorAddressString = addressUtils.bufferToAddress(validatorAddressBuffer, this._config.addressPrefix);
         if (validatorAddressString === null) {
-            this._safeLogApply(OperationType.TX, "Invalid validator address.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid validator address.");
+        }
 
         const validatorPublicKey = tracCryptoApi.address.decodeSafe(validatorAddressString);
         if (b4a.equals(validatorPublicKey, NULL_BUFFER)) {
-            this._safeLogApply(OperationType.TX, "Failed to decode validator public key.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to decode validator public key.");
+        }
 
         // recreate validator message
         const validatorMessage = createMessage(
@@ -111,73 +99,63 @@ export const handleApplyTxOperation = baseState => class extends baseState {
         );
 
         if (validatorMessage.length === 0) {
-            this._safeLogApply(OperationType.TX, "Invalid validator message.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid validator message.");
+        }
 
         const validatorMessageHash = await tracCryptoApi.hash.blake3Safe(validatorMessage);
         const isValidatorSignatureValid = tracCryptoApi.signature.verify(op.txo.vs, validatorMessageHash, validatorPublicKey);
         if (!isValidatorSignatureValid) {
-            this._safeLogApply(OperationType.TX, "Failed to verify validator message signature.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to verify validator message signature.");
+        }
 
         // verify tx validity - prevent deferred execution attack
         const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
         if (indexersSequenceState === null) {
-            this._safeLogApply(OperationType.TX, "Indexer sequence state is invalid.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Indexer sequence state is invalid.");
+        }
 
         if (!b4a.equals(op.txo.txv, indexersSequenceState)) {
-            this._safeLogApply(OperationType.TX, "Transaction was not executed.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Transaction was not executed.");
+        }
 
         const validatorEntryBuffer = await this._getEntryApply(validatorAddressString, batch);
 
         // Validator consistency checks
         const isValidatorValid = await this._isValidatorValidApply(validatorEntryBuffer, node, op);
         if (!isValidatorValid) {
-            this._safeLogApply(OperationType.TX, "Validator consistency check failed.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Validator consistency check failed.");
         }
 
         // anti-replay attack
         const hashHexString = op.txo.tx.toString('hex');
         const opEntry = await this._getEntryApply(hashHexString, batch);
         if (opEntry !== null) {
-            this._safeLogApply(OperationType.TX, "Operation has already been applied.", node.from.key)
-            return Status.IGNORE;
-        };
+            return this._ignoreApply("Operation has already been applied.");
+        }
 
         // if user is performing a transaction on non-deployed bootstrap, then we need to reject it.
         // if deployment/<bootstrap> is not null then it means that the bootstrap is already deployed, and it should
         // point to payload, which is pointing to the txHash.
         const bootstrapHasBeenRegistered = await this._getDeploymentEntryApply(op.txo.bs.toString('hex'), batch);
         if (bootstrapHasBeenRegistered === null) {
-            this._safeLogApply(OperationType.TX, "Bootstrap has not been registered.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Bootstrap has not been registered.");
+        }
 
         // check the subnetwork creator address
         const deploymentEntry = deploymentEntryUtils.decode(bootstrapHasBeenRegistered, this._config.addressLength);
         if (deploymentEntry === null) {
-            this._safeLogApply(OperationType.TX, "Invalid deployment entry.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid deployment entry.");
+        }
 
         const subnetworkCreatorAddressString = addressUtils.bufferToAddress(deploymentEntry.address, this._config.addressPrefix);
         if (subnetworkCreatorAddressString === null) {
-            this._safeLogApply(OperationType.TX, "Invalid subnet creator address.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid subnet creator address.");
+        }
 
         const feeAmount = toBalance(transactionUtils.FEE);
         if (feeAmount === null) {
-            this._safeLogApply(OperationType.TX, "Invalid fee amount.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid fee amount.");
+        }
 
         const transferFeeTxOperationResult = await this._transferFeeTxOperation(
             requesterAddressString,
@@ -189,40 +167,36 @@ export const handleApplyTxOperation = baseState => class extends baseState {
             node
         );
 
-        // TODO: cover next 4 guards below with tests
         if (transferFeeTxOperationResult === null) {
-            this._safeLogApply(OperationType.TX, "Fee transfer operation failed completely.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Fee transfer operation failed completely.");
         }
 
-        if (transferFeeTxOperationResult === Status.IGNORE) {
-            this._safeLogApply(OperationType.TX, "Fee transfer operation skipped.", node.from.key);
-            return Status.IGNORE;
+        if (transferFeeTxOperationResult.status === Status.IGNORE) {
+            return transferFeeTxOperationResult;
         }
 
-        if (transferFeeTxOperationResult.requesterEntry === null) {
-            this._safeLogApply(OperationType.TX, "Failed to process requester fee deduction.", node.from.key)
-            return Status.FAILURE;
+        const { requesterEntry, validatorEntry, subnetworkCreatorEntry } = transferFeeTxOperationResult;
+        if (!isBufferValid(requesterEntry, nodeEntryUtils.NODE_ENTRY_SIZE)) {
+            return this._failApply("Failed to process requester fee deduction.");
         }
 
-        if (transferFeeTxOperationResult.validatorEntry === null) {
-            this._safeLogApply(OperationType.TX, "Failed to process validator fee reward.", node.from.key)
-            return Status.FAILURE;
+        if (!isBufferValid(validatorEntry, nodeEntryUtils.NODE_ENTRY_SIZE)) {
+            return this._failApply("Failed to process validator fee reward.");
         }
 
-        await batch.put(requesterAddressString, transferFeeTxOperationResult.requesterEntry);
-        await batch.put(validatorAddressString, transferFeeTxOperationResult.validatorEntry);
-
-        // Handle optional subnetwork creator fee - may be null if creator is requester or validator
-        if (transferFeeTxOperationResult.subnetworkCreatorEntry !== null) {
-            await batch.put(subnetworkCreatorAddressString, transferFeeTxOperationResult.subnetworkCreatorEntry);
+        const changes = [
+            putChange(requesterAddressString, requesterEntry),
+            putChange(validatorAddressString, validatorEntry)
+        ];
+        // A creator who is also the requester or validator has no separate credit.
+        if (subnetworkCreatorEntry !== null) {
+            if (!isBufferValid(subnetworkCreatorEntry, nodeEntryUtils.NODE_ENTRY_SIZE)) {
+                return this._failApply("Failed to process subnetwork creator fee reward.");
+            }
+            changes.push(putChange(subnetworkCreatorAddressString, subnetworkCreatorEntry));
         }
-        await batch.put(hashHexString, node.value);
-
-        if (this._config.enableTxApplyLogs) {
-            console.info(`Subnetwork TX operation: ${hashHexString} has been appended.`);
-        }
-        return Status.SUCCESS;
+        changes.push(putChange(hashHexString, node.value));
+        return this._successApply(changes, `Subnetwork TX operation: ${hashHexString} has been appended.`);
     }
 
     async _transferFeeTxOperation(requesterAddressString, validatorAddressString, validatorEntryBuffer, subnetworkCreatorAddressString, feeAmount, batch, node) {
@@ -260,7 +234,7 @@ export const handleApplyTxOperation = baseState => class extends baseState {
 
         if (!requesterBalance.greaterThanOrEquals(feeAmount)) {
             this._safeLogApply("transferFeeTxOperation", "Insufficient requester balance to pay fee.", node.from.key)
-            return Status.IGNORE;
+            return this._ignoreApply("Fee transfer operation skipped.");
         }
 
         const newRequesterBalance = requesterBalance.sub(feeAmount);

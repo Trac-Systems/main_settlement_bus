@@ -7,7 +7,9 @@ import { EntryType } from '../../../../src/utils/constants.js';
 import { assertPreparedWrites, prepareOperation } from './common/prepareOperation.js';
 import { setupBalanceInitializationScenario, buildBalanceInitializationPayload } from './balanceInitialization/balanceInitializationScenarioHelpers.js';
 import { buildDisableInitializationPayload } from './disableInitialization/disableInitializationScenarioHelpers.js';
+import { buildBootstrapDeploymentPayload } from './bootstrapDeployment/bootstrapDeploymentScenarioHelpers.js';
 import { setupTransferScenario, buildTransferPayload } from './transfer/transferScenarioHelpers.js';
+import { buildTxOperationPayload } from './txOperation/txOperationScenarioHelpers.js';
 
 test('Balance initialization observes a disable earlier in the same batch', async t => {
     const context = await setupBalanceInitializationScenario(t);
@@ -52,4 +54,36 @@ test('TRANSFER preserves historical write order for separate and overlapping acc
     t.alike(await prepareOperation(validatorPeer, tooMuch), {
         status: Status.IGNORE, changes: [], reason: 'Transfer operation skipped.'
     });
+});
+
+test('A TX can use a deployment from the same batch and is charged only once', async t => {
+    const context = await setupTransferScenario(t);
+    const { senderPeer: deployerPeer, recipientPeer: broadcasterPeer, validatorPeer } = context.transferScenario;
+    const { base } = validatorPeer;
+    const externalBootstrap = deployerPeer.base.local.key;
+    const deployment = await buildBootstrapDeploymentPayload(context, { validatorPeer, deployerPeer, externalBootstrap });
+    const tx = await buildTxOperationPayload(context, { validatorPeer, broadcasterPeer, externalBootstrap });
+    const deploymentKey = EntryType.DEPLOYMENT + externalBootstrap.toString('hex');
+    const txKey = safeDecodeApplyOperation(tx).txo.tx.toString('hex');
+    const changes = await assertPreparedWrites(t, validatorPeer, deployment, [
+        deploymentKey, deployerPeer.wallet.address, validatorPeer.wallet.address, safeDecodeApplyOperation(deployment).bdo.tx.toString('hex')
+    ]);
+    t.alike(await prepareOperation(validatorPeer, tx), {
+        status: Status.FAILURE, changes: [], reason: 'Bootstrap has not been registered.'
+    });
+    const staged = new Map(changes.map(({ key, value }) => [key, value]));
+    const txChanges = await assertPreparedWrites(t, validatorPeer, tx, [
+        broadcasterPeer.wallet.address, validatorPeer.wallet.address, deployerPeer.wallet.address, txKey
+    ], staged);
+
+    const start = base.view.core.length;
+    await base.append([deployment, tx, tx]);
+    await base.update();
+    t.is(base.view.core.length - start, 8, 'four writes per accepted operation');
+    for (const { key, value } of txChanges) t.alike((await base.view.get(key)).value, value);
+    t.alike(await prepareOperation(validatorPeer, tx), {
+        status: Status.IGNORE, changes: [], reason: 'Operation has already been applied.'
+    });
+    await context.sync();
+    t.alike(await broadcasterPeer.base.view.core.treeHash(), await base.view.core.treeHash());
 });
