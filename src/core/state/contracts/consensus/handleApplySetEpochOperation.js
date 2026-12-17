@@ -1,31 +1,29 @@
 import b4a from 'b4a';
-import { CONSENSUS_CONFIG_INDEX_SIZE, ConsensusVersion, CustomEventType, EntryType, EPOCH_BYTE_LENGTH, HASH_BYTE_LENGTH, OperationType } from '../../../../utils/constants.js';
+import { CONSENSUS_CONFIG_INDEX_SIZE, ConsensusVersion, CustomEventType, EntryType, EPOCH_BYTE_LENGTH, HASH_BYTE_LENGTH } from '../../../../utils/constants.js';
 import tracCryptoApi from 'trac-crypto-api';
 import { verifyWesolowski } from '@tracsystems/trac-vdf';
 import { safeDecodeConsensusConfig, safeDecodeEpochProofV1, safeEncodeEpochProofV1, safeEncodeEpochRecord } from '../../../../codecs/apply/applyOperationCodec.js';
 import { createMessage, incrementBuffer, isBufferValid, NULL_BUFFER, safeReadUint32BE, safeReadUint8, safeToUIntString, uint16ToBuffer } from '../../../../utils/buffer.js';
 import { safeDecodeProofProposal, safeDecodeProofProposalApproval } from '../../../../codecs/consensus/v1/consensusV1OperationCodec.js';
 import addressUtils from '../../utils/address.js';
-import { Status } from '../../utils/transaction.js';
 import { safeDecodeVdfConfig } from '../../../../codecs/consensus/v1/vdfConfigCodec.js';
+import { ChangeType, putChange } from '../ApplyChanges.js';
 
 export const handleApplySetEpochOperation = baseState => class extends baseState {
 
-    async _handleApplySetEpochOperation(op, _view, base, node, batch) {
+    /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
+    async _handleApplySetEpochOperation(op, _view, base, _node, batch) {
         if (!this._stateValidationSchema.validateSetEpochOperation(op)) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Contract schema validation failed.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Contract schema validation failed.");
         }
 
         const currentConsensusConfigIndexBuffer = await this._getEntryApply(EntryType.CONSENSUS_CONFIG_CURRENT, batch);
         if (currentConsensusConfigIndexBuffer === null) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Consensus config is not initialized.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Consensus config is not initialized.");
         }
 
         if (currentConsensusConfigIndexBuffer.length !== CONSENSUS_CONFIG_INDEX_SIZE) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Consensus config data is malformed or corrupted.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Consensus config data is malformed or corrupted.");
         }
 
         const currentConsensusConfigIndex = safeReadUint32BE(currentConsensusConfigIndexBuffer);
@@ -34,42 +32,37 @@ export const handleApplySetEpochOperation = baseState => class extends baseState
             batch
         );
         if (consensusConfigBuffer === null) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Consensus config record does not exist.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Consensus config record does not exist.");
         }
 
         const consensusConfig = safeDecodeConsensusConfig(consensusConfigBuffer);
         if (consensusConfig === null) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Failed to decode consensus config.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Failed to decode consensus config.");
         }
 
         const consensusSchemaVersion = safeReadUint8(consensusConfig.sv);
         const epochSchemaVersion = safeReadUint8(op.seo.sv);
         if (consensusSchemaVersion !== epochSchemaVersion) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Epoch schema version does not match the current consensus config.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Epoch schema version does not match the current consensus config.");
         }
 
         // Use the config at this point in replay, including earlier updates in this batch.
         switch (consensusSchemaVersion) {
             case ConsensusVersion.VDF_V1:
-                return await this._applyVdfV1Epoch(op, consensusConfig, base, node, batch);
+                return this._applyVdfV1Epoch(op, consensusConfig, base, batch);
             default:
-                this._safeLogApply(OperationType.SET_EPOCH, "Unsupported epoch schema version.", node.from.key)
-                return Status.FAILURE;
+                return this._failApply("Unsupported epoch schema version.");
         }
     }
 
-    async _applyVdfV1Epoch(op, consensusConfig, base, node, batch) {
+    /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
+    async _applyVdfV1Epoch(op, consensusConfig, base, batch) {
         const epochProof = safeDecodeEpochProofV1(op.seo.data);
         if (epochProof === null) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Failed to decode epoch data.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Failed to decode epoch data.");
         }
         if (!this._stateValidationSchema.validateEpochProofV1(epochProof)) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Epoch data schema validation failed.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Epoch data schema validation failed.");
         }
 
         const { pd: encodedProofProposal, app: encodedApprovals } = epochProof;
@@ -77,72 +70,61 @@ export const handleApplySetEpochOperation = baseState => class extends baseState
         const requesterAddressBuffer = op.address;
         const requesterAddressString = addressUtils.bufferToAddress(requesterAddressBuffer, this._config.addressPrefix);
         if (requesterAddressString === null) {
-            this._safeLogApply(OperationType.BOOTSTRAP_DEPLOYMENT, "Requester address is invalid.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Requester address is invalid.");
         }
 
         // validate requester public key
         const requesterPublicKey = tracCryptoApi.address.decodeSafe(requesterAddressString);
         if (b4a.equals(requesterPublicKey, NULL_BUFFER)) {
-            this._safeLogApply(OperationType.BOOTSTRAP_DEPLOYMENT, "Failed to decode requester public key.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Failed to decode requester public key.");
         }
 
         const proofProposal = safeDecodeProofProposal(encodedProofProposal);
         if (proofProposal === null) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Failed to decode proof proposal.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Failed to decode proof proposal.");
         }
 
         const currentEpochBuffer = await this._getEntryApply(EntryType.EPOCH_CURRENT, batch);
         if (currentEpochBuffer === null) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Current epoch is not initialized. Genesis epoch has not been set.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Current epoch is not initialized. Genesis epoch has not been set.");
         }
 
         const nextEpochBuffer = incrementBuffer(currentEpochBuffer, EPOCH_BYTE_LENGTH);
         if (nextEpochBuffer === null) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Current epoch index value is invalid or corrupted", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Current epoch index value is invalid or corrupted");
         }
 
         const proposedEpochBuffer = proofProposal.epoch;
-        const epochIndexCompare = b4a.compare(nextEpochBuffer, proposedEpochBuffer)
+        const epochIndexCompare = b4a.compare(nextEpochBuffer, proposedEpochBuffer);
 
         // String helpers
         const currentEpochStr = safeToUIntString(currentEpochBuffer);
         const nextEpochStr = safeToUIntString(nextEpochBuffer);
         if (nextEpochStr === null || currentEpochStr === null) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Epoch index data is malformed or corrupted.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Epoch index data is malformed or corrupted.");
         }
 
         if (epochIndexCompare > 0) { // proposedEpoch < nextEpoch
-            this._safeLogApply(OperationType.SET_EPOCH, `Stale epoch proposal. Epoch ${currentEpochStr} is already committed.`, node.from.key)
-            return Status.IGNORE;
+            return this._ignoreApply(`Stale epoch proposal. Epoch ${currentEpochStr} is already committed.`);
         }
 
         if (epochIndexCompare < 0) { // proposedEpoch > nextEpoch
-            this._safeLogApply(OperationType.SET_EPOCH, `Unexpected epoch. Proposal must target epoch ${nextEpochStr} but got ${safeToUIntString(proposedEpochBuffer)}.`, node.from.key)
-            return Status.FAILURE;
+            return this._failApply(`Unexpected epoch. Proposal must target epoch ${nextEpochStr} but got ${safeToUIntString(proposedEpochBuffer)}.`);
         }
 
         const expectedNetworkId = uint16ToBuffer(this._config.networkId);
         if (!b4a.equals(proofProposal.network_id, expectedNetworkId)) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Invalid proof proposal network id.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Invalid proof proposal network id.");
         }
 
         const currentEpochHash = await this._getEntryApply(EntryType.EPOCH + currentEpochStr, batch);
         if (currentEpochHash === null || !b4a.equals(currentEpochHash, proofProposal.previous_epoch_record_hash)) {
-            this._safeLogApply(OperationType.SET_EPOCH, `Previous epoch record hash mismatch for epoch ${currentEpochStr}.`, node.from.key)
-            return Status.FAILURE;
+            return this._failApply(`Previous epoch record hash mismatch for epoch ${currentEpochStr}.`);
         }
 
         const decodedVdfParams = safeDecodeVdfConfig(consensusConfig.cd);
         if (decodedVdfParams === null) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Invalid VDF params value.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Invalid VDF params value.");
         }
 
         const { difficulty, discriminantBitSize } = decodedVdfParams;
@@ -150,8 +132,7 @@ export const handleApplySetEpochOperation = baseState => class extends baseState
             !b4a.equals(difficulty, proofProposal.difficulty) ||
             !b4a.equals(discriminantBitSize, proofProposal.discriminant_bit_size)
         ) {
-            this._safeLogApply(OperationType.SET_EPOCH, "VDF parameters do not match the current consensus config.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("VDF parameters do not match the current consensus config.");
         }
 
         const indexers = Object.values(base.system.indexers);
@@ -165,8 +146,7 @@ export const handleApplySetEpochOperation = baseState => class extends baseState
 
         const proposerAddress = addressUtils.bufferToAddress(proofProposal.proposer, this._config.addressPrefix);
         if (!proposerAddress || !indexerAddresses.has(proposerAddress)) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Proposer is not a registered indexer.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Proposer is not a registered indexer.");
         }
 
         const indexerCount = indexers.length;
@@ -174,8 +154,7 @@ export const handleApplySetEpochOperation = baseState => class extends baseState
         const approvalCount = 1 + encodedApprovals.length; // proposer plus submitted approvals (proposer's own verified signature counts as one approval)
 
         if (approvalCount < quorumThreshold) {
-            this._safeLogApply(OperationType.SET_EPOCH, `Insufficient submitted approvals for quorum. Required ${quorumThreshold}, got ${approvalCount}.`, node.from.key)
-            return Status.FAILURE;
+            return this._failApply(`Insufficient submitted approvals for quorum. Required ${quorumThreshold}, got ${approvalCount}.`);
         }
 
         const challengeData = createMessage(
@@ -195,8 +174,7 @@ export const handleApplySetEpochOperation = baseState => class extends baseState
             proposalSignatureVerified = tracCryptoApi.signature.verify(proofProposal.signature, proposalHash, proposerPublicKey);
         }
         if (!proposalSignatureVerified) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Failed to verify proof proposal signature.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Failed to verify proof proposal signature.");
         }
 
         const approvalErrorMessage = await this._validateEpochApprovals(
@@ -207,8 +185,7 @@ export const handleApplySetEpochOperation = baseState => class extends baseState
             proofProposal
         );
         if (approvalErrorMessage) {
-            this._safeLogApply(OperationType.SET_EPOCH, approvalErrorMessage, node.from.key)
-            return Status.FAILURE;
+            return this._failApply(approvalErrorMessage);
         }
 
         let vdfProofVerified = false;
@@ -223,38 +200,35 @@ export const handleApplySetEpochOperation = baseState => class extends baseState
             console.error(error);
         }
         if (!vdfProofVerified) {
-            this._safeLogApply(OperationType.SET_EPOCH, "VDF proof is invalid.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("VDF proof is invalid.");
         }
 
         const encodedEpochProof = safeEncodeEpochProofV1(epochProof);
         if (encodedEpochProof.length === 0) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Failed to encode epoch proof.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Failed to encode epoch proof.");
         }
 
         const encodedEpochRecord = safeEncodeEpochRecord({ sv: op.seo.sv, data: encodedEpochProof });
         if (encodedEpochRecord.length === 0) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Failed to encode epoch record.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Failed to encode epoch record.");
         }
 
         const epochProofHash = await tracCryptoApi.hash.blake3Safe(encodedEpochRecord);
         if (!isBufferValid(epochProofHash, HASH_BYTE_LENGTH)) {
-            this._safeLogApply(OperationType.SET_EPOCH, "Failed to hash epoch proof.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Failed to hash epoch proof.");
         }
 
-        await batch.put(EntryType.EPOCH_CURRENT, nextEpochBuffer);
-        await batch.put(EntryType.EPOCH + nextEpochStr, epochProofHash);
-        await batch.put(EntryType.EPOCH_HASH + epochProofHash.toString('hex'), encodedEpochRecord);
-
-        if (this._config.enableTxApplyLogs) {
-            console.info(`Epoch ${nextEpochStr} committed. proposer:approvals - ${proposerAddress}:${encodedApprovals.length + 1}`); // We should account for the proposer approval too, hence the '+ 1' at the end
-        }
-
-        this._emitEvent(CustomEventType.EPOCH_CREATED, { epoch: b4a.from(nextEpochBuffer), proposerAddress }); // notify epoch committed
-        return Status.SUCCESS;
+        /** @type {import('../ApplyChanges.js').ApplyChange[]} */
+        const changes = [
+            putChange(EntryType.EPOCH_CURRENT, nextEpochBuffer),
+            putChange(EntryType.EPOCH + nextEpochStr, epochProofHash),
+            putChange(EntryType.EPOCH_HASH + epochProofHash.toString('hex'), encodedEpochRecord),
+            {
+                type: ChangeType.QUEUE_EVENT,
+                event: { type: CustomEventType.EPOCH_CREATED, args: [{ epoch: b4a.from(nextEpochBuffer), proposerAddress }] }
+            }
+        ];
+        return this._successApply(changes, `Epoch ${nextEpochStr} committed. proposer:approvals - ${proposerAddress}:${approvalCount}`);
     }
 
     async _validateEpochApprovals(encodedApprovals, indexerAddresses, proposerAddress, challengeData, proofProposal) {

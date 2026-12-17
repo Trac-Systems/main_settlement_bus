@@ -41,6 +41,7 @@ export async function appendCapturingEpochEvents(context, payload) {
 
     try {
         await appendAndUpdate(context.adminBootstrap.base, payload);
+        context.adminBootstrap.state.handleViewUpdate(context.adminBootstrap.base.view.core.length);
     } finally {
         context.adminBootstrap.state.off(CustomEventType.EPOCH_CREATED, listener);
     }

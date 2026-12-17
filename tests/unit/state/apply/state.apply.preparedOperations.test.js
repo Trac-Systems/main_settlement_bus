@@ -6,7 +6,10 @@ import { $TNK } from '../../../../src/core/state/utils/balance.js';
 import nodeEntryUtils from '../../../../src/core/state/utils/nodeEntry.js';
 import { Status } from '../../../../src/core/state/utils/transaction.js';
 import { CustomEventType, EntryType } from '../../../../src/utils/constants.js';
+import { setupStateNetwork } from '../../../helpers/StateNetworkFactory.js';
+import { keepBareAliveForVdf } from '../../../helpers/vdf.js';
 import { assertPreparedWrites, prepareOperation } from './common/prepareOperation.js';
+import { buildAddAdminRequesterPayload } from './addAdmin/addAdminScenarioHelpers.js';
 import { setupBalanceInitializationScenario, buildBalanceInitializationPayload } from './balanceInitialization/balanceInitializationScenarioHelpers.js';
 import { buildDisableInitializationPayload } from './disableInitialization/disableInitializationScenarioHelpers.js';
 import { buildBootstrapDeploymentPayload } from './bootstrapDeployment/bootstrapDeploymentScenarioHelpers.js';
@@ -14,6 +17,7 @@ import { setupTransferScenario, buildTransferPayload } from './transfer/transfer
 import { buildTxOperationPayload } from './txOperation/txOperationScenarioHelpers.js';
 import { setupSetGenesisEpochScenario, buildSetGenesisEpochPayload } from './setGenesisEpoch/setGenesisEpochScenarioHelpers.js';
 import { buildSetConsensusConfigPayload } from './setConsensusConfig/setConsensusConfigScenarioHelpers.js';
+import { buildSetEpochPayload, VDF_DIFFICULTY } from './setEpoch/setEpochScenarioHelpers.js';
 
 test('Balance initialization observes a disable earlier in the same batch', async t => {
     const context = await setupBalanceInitializationScenario(t);
@@ -133,4 +137,45 @@ test('Genesis and consensus config changes stay unpublished if the batch fails t
     t.ok(writes.has(EntryType.CONSENSUS_CONFIG_RECORD + 1), 'the second operation saw genesis');
     state.handleViewUpdate(Number.MAX_SAFE_INTEGER);
     t.alike(events, [], 'failed flush leaves no pending events');
+});
+
+test('Autobase publishes genesis, epoch and config events in signed view order', async t => {
+    keepBareAliveForVdf(t);
+    const context = await setupStateNetwork({
+        nodes: 1, useStateBase: true, seedIndexers: false, stateOptions: { enableTxApplyLogs: false }
+    });
+    t.teardown(() => context.teardown());
+    const peer = context.adminBootstrap;
+    const { state, base } = peer;
+    await state.append(null);
+    await state.append(await buildAddAdminRequesterPayload(context));
+
+    const events = [];
+    for (const type of [CustomEventType.GENESIS_EPOCH_CREATED, CustomEventType.EPOCH_CREATED, CustomEventType.CONSENSUS_CONFIG_CHANGED]) {
+        state.on(type, () => events.push([type, state.getSignedLength()]));
+    }
+    await state.append(await buildSetGenesisEpochPayload(context, { difficulty: VDF_DIFFICULTY }));
+    await state.refresh();
+    const genesisLength = base.view.core.length;
+    t.alike(events, [[CustomEventType.GENESIS_EPOCH_CREATED, genesisLength]]);
+
+    const epoch = await buildSetEpochPayload(context, { approverNodes: [] });
+    const result = await prepareOperation(peer, epoch);
+    t.is(result.status, Status.SUCCESS);
+    t.ok(validChanges(result.changes));
+    t.alike(result.changes.slice(0, -1).map(change => change.key), [
+        EntryType.EPOCH_CURRENT, EntryType.EPOCH + 1, EntryType.EPOCH_HASH + result.changes[1].value.toString('hex')
+    ]);
+    t.is(result.changes.at(-1).event.type, CustomEventType.EPOCH_CREATED);
+    t.is(events.length, 1, 'preparation did not publish the epoch');
+
+    await state.append([epoch, await buildSetConsensusConfigPayload(context)]);
+    await state.refresh();
+    const length = base.view.core.length;
+    t.is(length, genesisLength + 6);
+    t.alike(events, [
+        [CustomEventType.GENESIS_EPOCH_CREATED, genesisLength],
+        [CustomEventType.EPOCH_CREATED, length],
+        [CustomEventType.CONSENSUS_CONFIG_CHANGED, length]
+    ]);
 });
