@@ -14,9 +14,10 @@ import {
     safeEncodeApplyOperation,
 } from '../../../../../src/codecs/apply/applyOperationCodec.js';
 import {bigIntToBuffer, createMessage, uint64ToBuffer} from '../../../../../src/utils/buffer.js';
-import {OperationType} from '../../../../../src/utils/constants.js';
+import {EntryType, OperationType} from '../../../../../src/utils/constants.js';
 import {createHtlcLockSigningMessage} from '../../../../../src/utils/htlcLock.js';
 import {config} from '../../../../helpers/config.js';
+import {assertPreparedWrites} from '../common/prepareOperation.js';
 import {applyWithEntryOverrides} from '../setGenesisEpoch/setGenesisEpochScenarioHelpers.js';
 import {buildTransferPayload, DEFAULT_INITIAL_BALANCE} from '../transfer/transferScenarioHelpers.js';
 import {initializeBalances, whitelistAddress} from '../common/commonScenarioHelper.js';
@@ -45,6 +46,10 @@ test('State.apply HTLC_LOCK creates escrow and applies balances once', async t =
     const makerBefore = await readNodeEntry(validatorPeer.base, makerPeer.wallet.address);
     const validatorBefore = await readNodeEntry(validatorPeer.base, validatorPeer.wallet.address);
 
+    const lockId = operation.hlo.tx.toString('hex');
+    await assertPreparedWrites(t, validatorPeer, payload, [
+        makerPeer.wallet.address, validatorPeer.wallet.address, EntryType.HTLC_ESCROW + lockId, lockId
+    ]);
     await appendHtlcLock(context, payload);
 
     const makerAfter = await readNodeEntry(validatorPeer.base, makerPeer.wallet.address);

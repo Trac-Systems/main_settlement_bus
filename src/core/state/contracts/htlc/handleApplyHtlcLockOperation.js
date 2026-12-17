@@ -4,43 +4,39 @@ import tracCryptoApi from 'trac-crypto-api';
 import { createMessage, isBufferValid, isZeroBuffer } from '../../../../utils/buffer.js';
 import addressUtils from '../../utils/address.js';
 import nodeEntryUtils from '../../utils/nodeEntry.js';
-import transactionUtils, { Status } from '../../utils/transaction.js';
+import transactionUtils from '../../utils/transaction.js';
 import { PERCENT_75, toBalance } from '../../utils/balance.js';
 import * as escrowEntryUtils from '../../utils/escrowEntry.js';
 import { createHtlcLockSigningMessage, verifyOrderedHtlcCosignerSignatures } from './lockAuthorization.js';
+import { putChange } from '../ApplyChanges.js';
 
 export const handleApplyHtlcLockOperation = baseState => class extends baseState {
 
+    /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
     async _handleApplyHtlcLockOperation(op, view, base, node, batch) {
         if (!this._stateValidationSchema.validateHtlcLockOperation(op)) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Contract schema validation failed.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Contract schema validation failed.");
         }
 
         if (!Object.hasOwn(op.hlo, "vs") || !Object.hasOwn(op.hlo, "va") || !Object.hasOwn(op.hlo, "vn")) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Operation is not complete.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Operation is not complete.");
         }
 
         if (b4a.equals(op.address, op.hlo.va)) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Validator cannot sign its own transaction.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Validator cannot sign its own transaction.");
         }
 
         if (b4a.equals(op.hlo.in, op.hlo.vn)) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Nonces should not be the same.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Nonces should not be the same.");
         }
 
         if (b4a.equals(op.hlo.is, op.hlo.vs)) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Signatures should not be the same.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Signatures should not be the same.");
         }
 
         const lockerAddressString = addressUtils.bufferToAddress(op.address, this._config.addressPrefix);
         if (lockerAddressString === null) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Locker address is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Locker address is invalid.");
         }
 
         const lockerPublicKey = tracCryptoApi.address.decodeSafe(lockerAddressString);
@@ -49,8 +45,7 @@ export const handleApplyHtlcLockOperation = baseState => class extends baseState
             lockerPublicKey.length !== PUBLIC_KEY_LENGTH ||
             isZeroBuffer(lockerPublicKey)
         ) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Failed to decode locker public key.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Failed to decode locker public key.");
         }
 
         let lockerMessage;
@@ -61,42 +56,35 @@ export const handleApplyHtlcLockOperation = baseState => class extends baseState
                 op.hlo
             );
         } catch {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Invalid locker message.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Invalid locker message.");
         }
 
         const regeneratedTxHash = await tracCryptoApi.hash.blake3Safe(lockerMessage);
         if (!isBufferValid(regeneratedTxHash, HASH_BYTE_LENGTH)) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Failed to hash locker message.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Failed to hash locker message.");
         }
         if (!b4a.equals(regeneratedTxHash, op.hlo.tx)) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Message hash does not match the tx_hash.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Message hash does not match the tx_hash.");
         }
 
         if (!tracCryptoApi.signature.verify(op.hlo.is, regeneratedTxHash, lockerPublicKey)) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Failed to verify locker signature.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Failed to verify locker signature.");
         }
 
         if (!b4a.equals(lockerPublicKey, op.hlo.ss[0])) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Signer zero does not match the locker.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Signer zero does not match the locker.");
         }
 
         if (
             1 + op.hlo.cs.length < op.hlo.th[0] ||
             !verifyOrderedHtlcCosignerSignatures(op.hlo.cs, op.hlo.tx, op.hlo.ss)
         ) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "HTLC cosigner authorization is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("HTLC cosigner authorization is invalid.");
         }
 
         const validatorAddressString = addressUtils.bufferToAddress(op.hlo.va, this._config.addressPrefix);
         if (validatorAddressString === null) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Validator address is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Validator address is invalid.");
         }
 
         const validatorPublicKey = tracCryptoApi.address.decodeSafe(validatorAddressString);
@@ -105,8 +93,7 @@ export const handleApplyHtlcLockOperation = baseState => class extends baseState
             validatorPublicKey.length !== PUBLIC_KEY_LENGTH ||
             isZeroBuffer(validatorPublicKey)
         ) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Failed to decode validator public key.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Failed to decode validator public key.");
         }
 
         const validatorMessage = createMessage(
@@ -116,115 +103,97 @@ export const handleApplyHtlcLockOperation = baseState => class extends baseState
             OperationType.HTLC_LOCK
         );
         if (validatorMessage.length === 0) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Invalid validator message.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Invalid validator message.");
         }
 
         const validatorMessageHash = await tracCryptoApi.hash.blake3Safe(validatorMessage);
         if (!isBufferValid(validatorMessageHash, HASH_BYTE_LENGTH)) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Failed to hash validator message.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Failed to hash validator message.");
         }
         if (!tracCryptoApi.signature.verify(op.hlo.vs, validatorMessageHash, validatorPublicKey)) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Failed to verify validator signature.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Failed to verify validator signature.");
         }
 
         const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
         if (indexersSequenceState === null) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Indexer sequence state is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Indexer sequence state is invalid.");
         }
         if (!b4a.equals(op.hlo.txv, indexersSequenceState)) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Transaction was not executed.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Transaction was not executed.");
         }
 
         const validatorEntryBuffer = await this._getEntryApply(validatorAddressString, batch);
         if (!await this._isValidatorValidApply(validatorEntryBuffer, node, op)) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Validator consistency check failed.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Validator consistency check failed.");
         }
 
         const lockIdHex = b4a.toString(op.hlo.tx, 'hex');
         const operationEntry = await this._getEntryApply(lockIdHex, batch);
         if (operationEntry !== null) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Operation has already been applied.", node.from.key);
-            return Status.IGNORE;
+            return this._ignoreApply("Operation has already been applied.");
         }
 
         const escrowKey = EntryType.HTLC_ESCROW + lockIdHex;
         const existingEscrow = await this._getEntryApply(escrowKey, batch);
         if (existingEscrow !== null) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "HTLC escrow already exists.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("HTLC escrow already exists.");
         }
 
         const currentEpochBuffer = await this._getEntryApply(EntryType.EPOCH_CURRENT, batch);
         if (!isBufferValid(currentEpochBuffer, EPOCH_BYTE_LENGTH)) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Current epoch is not initialized or is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Current epoch is not initialized or is invalid.");
         }
 
         const currentEpoch = currentEpochBuffer.readBigUInt64BE(0);
         const refundEpoch = op.hlo.re.readBigUInt64BE(0);
         if (refundEpoch < currentEpoch + HTLC_MIN_LOCK_DURATION_EPOCHS) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Refund epoch is below the minimum lock duration.", node.from.key);
-            return Status.IGNORE;
+            return this._ignoreApply("Refund epoch is below the minimum lock duration.");
         }
 
         const principal = toBalance(op.hlo.am);
         const surchargeFee = toBalance(op.hlo.fa);
         const networkFee = toBalance(transactionUtils.FEE);
         if (principal === null || surchargeFee === null || networkFee === null) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Invalid HTLC or network fee amount.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Invalid HTLC or network fee amount.");
         }
 
         const escrowAmount = principal.add(surchargeFee);
         const totalDeductedAmount = escrowAmount?.add(networkFee) ?? null;
         if (escrowAmount === null || totalDeductedAmount === null) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "HTLC total amount overflow.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("HTLC total amount overflow.");
         }
 
         const lockerEntryBuffer = await this._getEntryApply(lockerAddressString, batch);
         const lockerEntry = nodeEntryUtils.decode(lockerEntryBuffer);
         if (lockerEntry === null) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Locker account does not exist or is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Locker account does not exist or is invalid.");
         }
 
         const lockerBalance = toBalance(lockerEntry.balance);
         if (lockerBalance === null) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Locker balance is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Locker balance is invalid.");
         }
         if (!lockerBalance.greaterThanOrEquals(totalDeductedAmount)) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Insufficient locker balance.", node.from.key);
-            return Status.IGNORE;
+            return this._ignoreApply("Insufficient locker balance.");
         }
 
         const updatedLockerBalance = lockerBalance.sub(totalDeductedAmount);
         const updatedLockerEntry = updatedLockerBalance?.update(lockerEntryBuffer) ?? null;
-        if (updatedLockerEntry === null) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Failed to update locker balance.", node.from.key);
-            return Status.FAILURE;
+        if (!isBufferValid(updatedLockerEntry, nodeEntryUtils.NODE_ENTRY_SIZE)) {
+            return this._failApply("Failed to update locker balance.");
         }
 
         const validatorEntry = nodeEntryUtils.decode(validatorEntryBuffer);
         const validatorBalance = validatorEntry ? toBalance(validatorEntry.balance) : null;
         const validatorReward = networkFee.percentage(PERCENT_75);
         if (validatorBalance === null || validatorReward === null) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Validator balance or reward is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Validator balance or reward is invalid.");
         }
 
         const updatedValidatorBalance = validatorBalance.add(validatorReward);
         const updatedValidatorEntry = updatedValidatorBalance?.update(validatorEntryBuffer) ?? null;
-        if (updatedValidatorEntry === null) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Failed to update validator balance.", node.from.key);
-            return Status.FAILURE;
+        if (!isBufferValid(updatedValidatorEntry, nodeEntryUtils.NODE_ENTRY_SIZE)) {
+            return this._failApply("Failed to update validator balance.");
         }
 
         const escrowEntry = escrowEntryUtils.init({
@@ -240,18 +209,15 @@ export const handleApplyHtlcLockOperation = baseState => class extends baseState
             metadata: op.hlo.md,
         }, this._config.addressPrefix);
         if (escrowEntry.length === 0) {
-            this._safeLogApply(OperationType.HTLC_LOCK, "Failed to encode HTLC escrow.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Failed to encode HTLC escrow.");
         }
 
-        await batch.put(lockerAddressString, updatedLockerEntry);
-        await batch.put(validatorAddressString, updatedValidatorEntry);
-        await batch.put(escrowKey, escrowEntry);
-        await batch.put(lockIdHex, node.value);
-
-        if (this._config.enableTxApplyLogs) {
-            console.info(`HTLC lock operation: ${lockIdHex} has been appended.`);
-        }
-        return Status.SUCCESS;
+        const changes = [
+            putChange(lockerAddressString, updatedLockerEntry),
+            putChange(validatorAddressString, updatedValidatorEntry),
+            putChange(escrowKey, escrowEntry),
+            putChange(lockIdHex, node.value)
+        ];
+        return this._successApply(changes, `HTLC lock operation: ${lockIdHex} has been appended.`);
     }
 };
