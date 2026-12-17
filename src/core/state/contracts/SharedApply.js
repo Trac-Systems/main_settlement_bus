@@ -1,5 +1,5 @@
 import b4a from 'b4a';
-import { CONSENSUS_CONFIG_SCHEMA_VERSION_BYTE_LENGTH, ConsensusVersion, EntryType, VDF_PROOF_BYTE_LENGTHS } from '../../../utils/constants.js';
+import { CONSENSUS_CONFIG_SCHEMA_VERSION_BYTE_LENGTH, ConsensusVersion, EntryType, LICENSE_BYTE_LENGTH, UINT32_MAX, VDF_PROOF_BYTE_LENGTHS } from '../../../utils/constants.js';
 import tracCryptoApi from 'trac-crypto-api';
 import { deepCopyBuffer, isBufferValid, isZeroBuffer, NULL_BUFFER, safeReadUint8, safeWriteUInt32BE } from '../../../utils/buffer.js';
 import { safeDecodeVdfConfig } from '../../../codecs/consensus/v1/vdfConfigCodec.js';
@@ -377,20 +377,20 @@ export const sharedApply = baseState => class extends baseState {
     }
 
     async _applyAssignNewLicense(batch) {
-        let licenseCount = await this._applyGetLicenseCount(batch)
-        let newLicenseLength;
-        if (licenseCount === null) {
-            // Initialize the writers length entry if it does not exist
-            const bufferedLength = lengthEntryUtils.init(0);
-            licenseCount = lengthEntryUtils.decodeBE(bufferedLength);
-            newLicenseLength = lengthEntryUtils.incrementBE(licenseCount);
-        } else {
-            // Decode and increment the existing writers length entry
-            licenseCount = lengthEntryUtils.decodeBE(licenseCount);
-            newLicenseLength = lengthEntryUtils.incrementBE(licenseCount);
+        const count = await this._applyGetLicenseCount(batch);
+        if (count !== null && !isBufferValid(count, LICENSE_BYTE_LENGTH)) {
+            return { reason: 'Invalid license count.' };
         }
-        const decodedNewLicenseLength = lengthEntryUtils.decodeBE(newLicenseLength);
 
-        return { newLicenseLength, decodedNewLicenseLength, id: decodedNewLicenseLength, value: newLicenseLength };
+        const current = count === null ? 0 : lengthEntryUtils.decodeBE(count);
+        if (current === UINT32_MAX) return { reason: 'Cannot increment the license count.' };
+
+        const id = current + 1;
+        if (await this._getEntryApply(EntryType.LICENSE_INDEX + id, batch) !== null) {
+            return { reason: 'License index already occupied.' };
+        }
+        const value = safeWriteUInt32BE(id);
+        if (!isBufferValid(value, LICENSE_BYTE_LENGTH)) return { reason: 'Failed to encode the license.' };
+        return { id, value };
     }
 };

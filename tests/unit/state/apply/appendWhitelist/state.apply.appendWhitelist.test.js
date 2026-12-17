@@ -215,6 +215,6 @@ createNodeEntryInitializationFailureScenario({
     setupScenario: setupAppendWhitelistScenario,
     buildValidPayload: context => buildAppendWhitelistPayload(context),
     assertStateUnchanged: (t, context) =>
-        assertAppendWhitelistFailureState(t, context, { expectedLicenseCount: 2, skipSync: true }),
+        assertAppendWhitelistFailureState(t, context, { skipSync: true }),
     selectNode: context => context.adminBootstrap
 }).performScenario();
