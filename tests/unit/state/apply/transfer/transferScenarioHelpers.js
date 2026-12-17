@@ -17,7 +17,6 @@ import { safeDecodeApplyOperation, safeEncodeApplyOperation } from '../../../../
 import { ZERO_WK } from '../../../../../src/utils/buffer.js';
 import { EntryType, OperationType } from '../../../../../src/utils/constants.js';
 import { createMessage } from '../../../../../src/utils/buffer.js';
-import OperationValidationScenarioBase from '../common/base/OperationValidationScenarioBase.js';
 import { config } from '../../../../helpers/config.js';
 
 export const DEFAULT_INITIAL_BALANCE = bigIntTo16ByteBuffer(decimalStringToBigInt('10'));
@@ -895,29 +894,6 @@ export async function applyTransferRecipientBalanceAddFailure(context, invalidPa
     } finally {
         balancePrototype.add = originalAdd;
     }
-}
-
-export function createTransferHandlerGuardBypassScenario({ title, logMessage, mutatePayload }) {
-    return new OperationValidationScenarioBase({
-        title,
-        setupScenario: setupTransferScenario,
-        buildValidPayload: context => buildTransferPayload(context),
-        mutatePayload: mutatePayload ?? ((_t, payload) => payload),
-        applyInvalidPayload: async (context, _invalidPayload) => {
-            const snapshots = await snapshotTransferEntries(context);
-            context.transferScenario = {
-                ...(context.transferScenario ?? {}),
-                handlerGuardSnapshot: snapshots
-            };
-            console.error(logMessage);
-        },
-        assertStateUnchanged: (t, context, _valid, invalid) =>
-            assertTransferFailureState(t, context, {
-                payload: invalid,
-                ...(context.transferScenario?.handlerGuardSnapshot ?? {})
-            }),
-        expectedLogs: [logMessage]
-    });
 }
 
 export async function applyTransferRecipientBalanceUpdateFailure(context, invalidPayload) {
