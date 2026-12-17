@@ -57,11 +57,8 @@ export const applyDispatcher = baseState => class extends baseState {
             const handler = this._getApplyOperationHandler(op.type);
 
             if (handler) {
-                const result = await handler(op, view, base, node, batch, postApplyEvents);
-                // Legacy handlers stage their own effects and return a numeric status.
-                const status = typeof result === 'number'
-                    ? result
-                    : await this._applyPreparedOperation(result, op.type, node.from.key, batch, base, postApplyEvents);
+                const result = await handler(op, view, base, node, batch);
+                const status = await this._applyPreparedOperation(result, op.type, node.from.key, batch, base, postApplyEvents);
                 if (status === Status.FAILURE) {
                     invalidOperations++;
                 } else if (status === Status.IGNORE) {
