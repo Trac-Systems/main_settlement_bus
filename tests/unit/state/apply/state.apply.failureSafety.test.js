@@ -8,11 +8,16 @@ import { overrideConfig } from '../../../helpers/config.js';
 import State from '../../../../src/core/state/State.js';
 import nodeEntryUtils from '../../../../src/core/state/utils/nodeEntry.js';
 import { applyStateMessageFactory } from '../../../../src/messages/state/applyStateMessageFactory.js';
+import { $TNK } from '../../../../src/core/state/utils/balance.js';
 import { Status } from '../../../../src/core/state/utils/transaction.js';
 import { ChangeType, putChange } from '../../../../src/core/state/contracts/ApplyChanges.js';
 import { safeDecodeApplyOperation, safeEncodeApplyOperation } from '../../../../src/codecs/apply/applyOperationCodec.js';
 import { CustomEventType, EntryType, OperationType } from '../../../../src/utils/constants.js';
+import { buildAddAdminRequesterPayload } from './addAdmin/addAdminScenarioHelpers.js';
+import { initializeBalances, whitelistAddress } from './common/commonScenarioHelper.js';
 import { setupAddWriterScenario, buildAddWriterPayload, buildRemoveWriterPayload, selectWriterPeer } from './addWriter/addWriterScenarioHelpers.js';
+import { buildAddIndexerPayload } from './addIndexer/addIndexerScenarioHelpers.js';
+import { buildBanValidatorPayload } from './banValidator/banValidatorScenarioHelpers.js';
 
 async function openState(t, wallet, store = null) {
     if (!store) [store] = await createStores(1, t);
@@ -232,3 +237,89 @@ test('ADD_WRITER and REMOVE_WRITER in one batch see consecutive roles and defer 
     t.alike(await writer.base.view.core.treeHash(), await base.view.core.treeHash());
     t.alike(await writer.base.system.core.treeHash(), await base.system.core.treeHash());
 });
+
+for (const operation of ['ADD_WRITER', 'REMOVE_WRITER', 'ADD_INDEXER', 'BAN_VALIDATOR']) {
+    const ban = operation === 'BAN_VALIDATOR';
+    const remove = operation === 'REMOVE_WRITER' || ban;
+    const promote = operation === 'ADD_INDEXER';
+    test(`${operation} rolls back membership and view on an apply error across restart`, async t => {
+        const dir = await t.tmp();
+        const options = { storage: () => dir };
+        const [store] = await createStores(1, t, options);
+        const [readerStore] = await createStores(1, t, { offset: 1 });
+        const writerKey = await Autobase.getLocalKey(readerStore);
+        const wallet = await createWallet();
+        const reader = await createWallet();
+        const state = await openState(t, wallet, store);
+        const { base } = state;
+        const context = { adminBootstrap: { base, state, wallet } };
+        await base.append(null);
+        await base.update();
+        await state.append(await buildAddAdminRequesterPayload(context));
+        await initializeBalances(context, [[reader.address, $TNK(10n)]]);
+        await whitelistAddress(context, reader.address);
+        const request = { readerPeer: { wallet: reader }, writerKeyBuffer: writerKey };
+        const add = await buildAddWriterPayload(context, request);
+        if (remove || promote) await state.append(add);
+        let payload = add;
+        if (operation === 'REMOVE_WRITER') payload = await buildRemoveWriterPayload(context, request);
+        if (promote) payload = await buildAddIndexerPayload(context, { writerPeer: request.readerPeer });
+        if (ban) payload = await buildBanValidatorPayload(context, { validatorPeer: request.readerPeer });
+        const op = safeDecodeApplyOperation(payload);
+        const tx = (op.aco ?? op.rao).tx.toString('hex');
+        const before = await checkpoint(state);
+        const error = new Error('injected apply failure');
+        const enqueue = sinon.spy(state._stateEventQueue, 'enqueue');
+        const onError = sinon.spy();
+        base.on('error', onError);
+        const applyNodes = state._applyNodes.bind(state);
+        let staged = false;
+        state._applyNodes = async (nodes, view, host, batch, events) => {
+            if (promote) {
+                // Abort between removing the writer and re-adding it as an indexer.
+                host.addWriter = async () => {
+                    staged = (await host.system.get(writerKey)).isRemoved;
+                    throw error;
+                };
+                return applyNodes(nodes, view, host, batch, events);
+            }
+            const failAt = remove ? 'flush' : 'put';
+            const original = batch[failAt].bind(batch);
+            batch[failAt] = async (...args) => {
+                await original(...args);
+                const member = await host.system.get(writerKey);
+                staged = member?.isRemoved === remove;
+                if (remove) staged = staged && !!(await view.get(tx));
+                throw error;
+            };
+            return applyNodes(nodes, view, host, batch, events);
+        };
+
+        // Autobase reports apply errors on the base and may also reject append.
+        try {
+            await base.append(payload);
+            await base.update();
+        } catch (err) {
+            if (err !== error && err.message !== 'Autobase is closing') throw err;
+        }
+        t.ok(staged, 'the membership change was visible inside apply');
+        t.ok(onError.calledWith(error), 'Autobase received the exception');
+        t.absent(enqueue.called, 'no event queued for the failed batch');
+        await state.close();
+        await store.close();
+
+        const [reopenedStore] = await createStores(1, t, options);
+        const reopened = await openState(t, wallet, reopenedStore);
+        t.alike(await checkpoint(reopened), before, 'writer length and both roots survived unchanged');
+        t.is(await reopened.base.view.get(tx), null);
+        await reopened.append(payload);
+        const member = await reopened.base.system.get(writerKey);
+        t.is(member.isRemoved, remove, 'retry changes membership');
+        t.is(member.isIndexer, promote);
+        const account = nodeEntryUtils.decode((await reopened.base.view.get(reader.address)).value);
+        t.is(account.isWriter, !remove, 'retry updates the account');
+        t.is(account.isIndexer, promote);
+        t.is(account.isWhitelisted, !ban);
+        t.alike((await reopened.base.view.get(tx)).value, payload);
+    });
+}
