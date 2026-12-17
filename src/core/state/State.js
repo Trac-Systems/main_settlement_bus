@@ -31,7 +31,14 @@ import { handleApplyHtlcLockOperation } from './contracts/htlc/handleApplyHtlcLo
 import { handleApplyHtlcClaimOperation } from './contracts/htlc/handleApplyHtlcClaimOperation.js';
 import { handleApplyHtlcRefundOperation } from './contracts/htlc/handleApplyHtlcRefundOperation.js';
 
-// TODO: _addWriter, _removeWriter, _transfer, _transferFeeTxOperation need to receive actor node entries as buffers.
+/**
+ * Only the composed State exposes both sets of methods.
+ * @typedef {ReturnType<typeof stateApi>['prototype']} StateApiMethods
+ * @typedef {ReturnType<typeof applyDispatcher>['prototype']} StateApplyMethods
+ */
+
+// TODO: _transfer and _transferFeeTxOperation need to receive actor node entries as buffers.
+/** @type {new (...args: any[]) => StateApiMethods & StateApplyMethods} */
 const StateBase = [
     stateApi,
     sharedApply,

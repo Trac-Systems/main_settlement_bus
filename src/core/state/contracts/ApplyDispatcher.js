@@ -6,7 +6,7 @@ import { ChangeType, validChanges } from './ApplyChanges.js';
 
 const OVERSIZED_BATCH_PENALTY_MULTIPLIER = BATCH_SIZE;
 
-export const applyDispatcher = baseState => class extends baseState {
+export const applyDispatcher = baseState => class extends /** @type {ApplyBase} */ (baseState) {
 
     async _apply(nodes, view, base) {
         const batch = view.batch();
@@ -152,3 +152,35 @@ export const applyDispatcher = baseState => class extends baseState {
         return handlers[type] || null;
     }
 };
+
+/**
+ * @template {(baseState: any) => new (...args: any[]) => any} Mixin
+ * @typedef {InstanceType<ReturnType<Mixin>>} MixinMethods
+ */
+
+/**
+ * State.js composes these mixins at runtime. Reference their methods directly
+ * so editors can resolve each handler without exposing StateApi to apply.
+ *
+ * @typedef {MixinMethods<typeof import('./SharedApply.js').sharedApply> &
+ *     MixinMethods<typeof import('./initialization/handleApplyInitializeBalanceOperation.js').handleApplyInitializeBalanceOperation> &
+ *     MixinMethods<typeof import('./initialization/handleApplyDisableBalanceInitializationOperation.js').handleApplyDisableBalanceInitializationOperation> &
+ *     MixinMethods<typeof import('./admin/handleApplyAddAdminOperation.js').handleApplyAddAdminOperation> &
+ *     MixinMethods<typeof import('./admin/handleApplyAppendWhitelistOperation.js').handleApplyAppendWhitelistOperation> &
+ *     MixinMethods<typeof import('./membership/handleApplyAddWriterOperation.js').handleApplyAddWriterOperation> &
+ *     MixinMethods<typeof import('./membership/handleApplyRemoveWriterOperation.js').handleApplyRemoveWriterOperation> &
+ *     MixinMethods<typeof import('./admin/handleApplyAdminRecoveryOperation.js').handleApplyAdminRecoveryOperation> &
+ *     MixinMethods<typeof import('./membership/handleApplyAddIndexerOperation.js').handleApplyAddIndexerOperation> &
+ *     MixinMethods<typeof import('./membership/handleApplyRemoveIndexerOperation.js').handleApplyRemoveIndexerOperation> &
+ *     MixinMethods<typeof import('./membership/handleApplyBanValidatorOperation.js').handleApplyBanValidatorOperation> &
+ *     MixinMethods<typeof import('./deployments/handleApplyBootstrapDeploymentOperation.js').handleApplyBootstrapDeploymentOperation> &
+ *     MixinMethods<typeof import('./transactions/handleApplyTxOperation.js').handleApplyTxOperation> &
+ *     MixinMethods<typeof import('./transactions/handleApplyTransferOperation.js').handleApplyTransferOperation> &
+ *     MixinMethods<typeof import('./consensus/handleApplySetEpochOperation.js').handleApplySetEpochOperation> &
+ *     MixinMethods<typeof import('./consensus/handleApplySetGenesisEpoch.js').handleApplySetGenesisEpoch> &
+ *     MixinMethods<typeof import('./consensus/handleApplySetConsensusConfig.js').handleApplySetConsensusConfig> &
+ *     MixinMethods<typeof import('./htlc/handleApplyHtlcLockOperation.js').handleApplyHtlcLockOperation> &
+ *     MixinMethods<typeof import('./htlc/handleApplyHtlcClaimOperation.js').handleApplyHtlcClaimOperation> &
+ *     MixinMethods<typeof import('./htlc/handleApplyHtlcRefundOperation.js').handleApplyHtlcRefundOperation>} ApplyMethods
+ * @typedef {new (...args: any[]) => ApplyMethods} ApplyBase
+ */
