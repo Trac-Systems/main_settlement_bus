@@ -149,21 +149,12 @@ export const sharedApply = baseState => class extends baseState {
     }
 
     async _updateWritersIndex(batch) {
-        // Retrieve and increment the writers length entry
-        let length = await this._getEntryApply(EntryType.WRITERS_LENGTH, batch);
-        let incrementedLength = null;
-        if (length === null) {
-            // Initialize the writers length entry if it does not exist
-            const bufferedLength = lengthEntryUtils.init(0);
-            length = lengthEntryUtils.decodeBE(bufferedLength);
-            incrementedLength = lengthEntryUtils.incrementBE(length);
-        } else {
-            // Decode and increment the existing writers length entry
-            length = lengthEntryUtils.decodeBE(length);
-            incrementedLength = lengthEntryUtils.incrementBE(length);
-        }
+        const count = await this._getEntryApply(EntryType.WRITERS_LENGTH, batch);
+        if (count !== null && !isBufferValid(count, 4)) return null;
 
-        return { length, incrementedLength }
+        const length = count === null ? 0 : lengthEntryUtils.decodeBE(count);
+        if (length === UINT32_MAX) return null;
+        return { length, incrementedLength: lengthEntryUtils.incrementBE(length) };
     }
 
     _safeLogApply(operationType = "Common", errorMessage, writingKey = null) {

@@ -17,6 +17,7 @@ import { buildAddAdminRequesterPayload } from './addAdmin/addAdminScenarioHelper
 import { initializeBalances, whitelistAddress } from './common/commonScenarioHelper.js';
 import { setupAddWriterScenario, buildAddWriterPayload, buildRemoveWriterPayload, selectWriterPeer } from './addWriter/addWriterScenarioHelpers.js';
 import { buildAddIndexerPayload } from './addIndexer/addIndexerScenarioHelpers.js';
+import { setupRemoveIndexerScenario, buildRemoveIndexerPayload } from './removeIndexer/removeIndexerScenarioHelpers.js';
 import { buildBanValidatorPayload } from './banValidator/banValidatorScenarioHelpers.js';
 
 async function openState(t, wallet, store = null) {
@@ -128,6 +129,74 @@ test('Apply closes its batch and propagates handler and flush errors (#1535)', a
         await t.exception(apply, failure === 'get' ? /test read failure/ : /test flush failure/);
         t.alike(calls, failure === 'get' ? ['close'] : ['flush', 'close']);
     }
+});
+
+for (const [operation, setupScenario, buildPayload] of [
+    ['ADD_WRITER', setupAddWriterScenario, buildAddWriterPayload],
+    ['REMOVE_INDEXER', setupRemoveIndexerScenario, buildRemoveIndexerPayload]
+]) {
+    test(`${operation} reads the writer count before changing membership (#1535)`, async t => {
+        const context = await setupScenario(t);
+        const { base, state } = context.adminBootstrap;
+        const payload = await buildPayload(context);
+        const calls = [];
+        const host = {
+            system: base.system,
+            addWriter: async () => calls.push('addWriter'),
+            removeWriter: async () => calls.push('removeWriter')
+        };
+        const batch = {
+            async get(key) {
+                if (key === EntryType.WRITERS_LENGTH) throw new Error('test counter read failure');
+                return base.view.get(key);
+            },
+            put: async () => calls.push('put'),
+            flush: async () => calls.push('flush'),
+            close: async () => calls.push('close')
+        };
+        const nodes = [{ from: { key: base.local.key }, value: payload }];
+        await t.exception(() => state.applyHandler(nodes, { batch: () => batch }, host), /test counter read failure/);
+        t.alike(calls, ['close'], 'no membership or batch mutations');
+
+        for (const value of [b4a.alloc(3), b4a.alloc(4, 0xff)]) {
+            calls.length = 0;
+            batch.get = async key => key === EntryType.WRITERS_LENGTH ? { value } : base.view.get(key);
+            await state.applyHandler(nodes, { batch: () => batch }, host);
+            t.alike(calls, ['flush', 'close'], 'rejects an invalid or exhausted count before changing membership');
+        }
+    });
+}
+
+test('ADD_ADMIN prepares all nine writes together or rejects the full operation', async t => {
+    const wallet = await createWallet();
+    const state = await openState(t, wallet);
+    const { base } = state;
+    await base.append(null);
+    await base.update();
+    const value = await buildAddAdminRequesterPayload({ adminBootstrap: { base, wallet } });
+    const op = safeDecodeApplyOperation(value);
+    const node = { from: { key: base.local.key }, value };
+    const prepare = async (conflict, value) => {
+        const batch = { get: async key => key === conflict ? { value } : base.view.get(key) };
+        return state._handleApplyAddAdminOperation(op, base.view, base, node, batch);
+    };
+    for (const [key, count] of [
+        [EntryType.LICENSE_COUNT, b4a.alloc(4, 0xff)],
+        [EntryType.LICENSE_INDEX + 1, op.address],
+        [EntryType.WRITERS_LENGTH, b4a.alloc(4, 0xff)]
+    ]) {
+        const result = await prepare(key, count);
+        t.is(result.status, Status.FAILURE);
+        t.alike(result.changes, []);
+    }
+    const result = await prepare();
+    t.is(result.status, Status.SUCCESS);
+    t.ok(result.changes.every(change => change.type === ChangeType.PUT));
+    t.alike(result.changes.map(change => change.key), [
+        EntryType.LICENSE_COUNT, EntryType.LICENSE_INDEX + 1, wallet.address,
+        EntryType.WRITER_ADDRESS + base.local.key.toString('hex'), EntryType.WRITERS_INDEX + 0,
+        EntryType.WRITERS_LENGTH, EntryType.ADMIN, EntryType.INITIALIZATION, op.cao.tx.toString('hex')
+    ]);
 });
 
 test('Apply checks the entire change list before staging any effects', async t => {
