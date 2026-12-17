@@ -605,7 +605,6 @@ export class MainSettlementBus extends ReadyResource {
         }
         await fileUtils.validateWhitelistMigrationData(addresses, WHITELIST_MIGRATION_DIR);
         const migrationNumber = await fileUtils.getNextMigrationNumber(WHITELIST_MIGRATION_DIR);
-        await fileUtils.createWhitelistEntryFile(addresses, migrationNumber, WHITELIST_MIGRATION_DIR);
 
         for (const addressToWhitelist of addresses) {
             const txValidity = await this.#state.getIndexerSequenceState();
@@ -626,6 +625,8 @@ export class MainSettlementBus extends ReadyResource {
         const totalElements = messages.size;
         let processedCount = 0;
 
+        // Reserve the migration file before publication. A rejected address must remain retryable.
+        await fileUtils.createWhitelistEntryFile([], migrationNumber, WHITELIST_MIGRATION_DIR);
         for (const [address, encodedPayload] of messages) {
             processedCount++;
             const isWhitelisted = await this.#state.isAddressWhitelisted(address);
@@ -637,7 +638,8 @@ export class MainSettlementBus extends ReadyResource {
                 continue;
             }
 
-            await this.#state.append(encodedPayload);
+            await this.#state.appendWhitelist(encodedPayload);
+            await fileUtils.appendWhitelistAddress(address, migrationNumber, WHITELIST_MIGRATION_DIR);
             // timesleep and validate if it becomes whitelisted
             // if node is not active we should not wait to long...
 

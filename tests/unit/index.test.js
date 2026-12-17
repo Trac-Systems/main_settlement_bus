@@ -18,7 +18,7 @@ import { errorMessageIncludes } from '../helpers/regexHelper.js';
 
 const isBareRuntime = typeof globalThis.Bare !== 'undefined';
 
-async function loadMainSettlementBus() {
+async function loadMainSettlementBus({ files = {} } = {}) {
     const { default: esmock } = await import('esmock');
     let stateInstance = null;
     let networkInstance = null;
@@ -77,6 +77,7 @@ async function loadMainSettlementBus() {
         '../../src/utils/fileUtils.js': {
             default: {
                 ensureKeyPathDir: sinon.stub().resolves(),
+                ...files,
             },
             verifyWalletPath: sinon.stub().resolves(),
         },
@@ -160,6 +161,37 @@ if (isBareRuntime) {
         t.pass('skipped in Bare because esmock depends on node:module');
     });
 } else {
+    test('MainSettlementBus records only published whitelist addresses when preflight fails (#1535)', async t => {
+        const config = buildGenesisConfig();
+        const wallet = await createWallet(config);
+        const provider = new WalletProvider(config);
+        const first = await provider.generate({ derivationPath: config.derivationPath });
+        const second = await provider.generate({ derivationPath: config.derivationPath });
+        const files = {
+            readAddressesFromWhitelistFile: sinon.stub().resolves([first.address, second.address]),
+            validateWhitelistMigrationData: sinon.stub().resolves(),
+            getNextMigrationNumber: sinon.stub().resolves(7),
+            createWhitelistEntryFile: sinon.stub().resolves(),
+            appendWhitelistAddress: sinon.stub().resolves()
+        };
+        const loaded = await loadMainSettlementBus({ files });
+        const msb = new loaded.MainSettlementBus(config, wallet);
+        t.teardown(() => msb.close());
+        await msb.ready();
+        const { state } = loaded;
+        state.getAdminEntry.resolves(adminEntryFor(wallet, state));
+        state.getNodeEntryUnsigned = sinon.stub().resolves(null);
+        state.isAddressWhitelisted = sinon.stub().resolves(false);
+        state.appendWhitelist = sinon.stub().resolves();
+        state.appendWhitelist.onSecondCall().rejects(new Error('preflight failed'));
+
+        await t.exception(() => msb.handleWhitelistOperations(), /preflight failed/);
+        t.ok(files.createWhitelistEntryFile.calledOnceWith([], 7));
+        t.ok(files.appendWhitelistAddress.calledOnceWith(first.address, 7));
+        t.ok(state.appendWhitelist.firstCall.calledBefore(files.appendWhitelistAddress.firstCall));
+        t.ok(state.append.notCalled);
+    });
+
     test('MainSettlementBus logs local autobase role status', async t => {
         const consoleLog = sinon.stub(console, 'log');
         t.teardown(() => consoleLog.restore());
