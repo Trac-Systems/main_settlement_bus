@@ -12,6 +12,7 @@ import {BALANCE_BYTE_LENGTH, EntryType, OperationType} from '../../../../../src/
 import {bigIntToBuffer, createMessage, uint64ToBuffer, ZERO_WK} from '../../../../../src/utils/buffer.js';
 import {deriveIndexerSequenceState} from '../../../../helpers/autobaseTestHelpers.js';
 import {config} from '../../../../helpers/config.js';
+import {assertPreparedWrites} from '../common/prepareOperation.js';
 import {applyWithEntryOverrides} from '../setGenesisEpoch/setGenesisEpochScenarioHelpers.js';
 import {
     appendHtlcLock,
@@ -59,11 +60,12 @@ test('State.apply HTLC_REFUND lets a third party return all escrowed TNK to the 
     const makerBefore = await readNodeEntry(validatorPeer.base, makerPeer.wallet.address);
     t.is(await readNodeEntry(validatorPeer.base, claimantPeer.wallet.address), null, 'submitter has no account');
 
-    await applyWithEntryOverrides(
-        context,
-        refundPayload,
-        new Map([[EntryType.EPOCH_CURRENT, decodeHtlcLockPayload(lockPayload).hlo.re]])
-    );
+    const overrides = new Map([[EntryType.EPOCH_CURRENT, decodeHtlcLockPayload(lockPayload).hlo.re]]);
+    const {hro} = safeDecodeApplyOperation(refundPayload);
+    await assertPreparedWrites(t, validatorPeer, refundPayload, [
+        makerPeer.wallet.address, EntryType.HTLC_ESCROW + hro.li.toString('hex'), hro.tx.toString('hex')
+    ], overrides);
+    await applyWithEntryOverrides(context, refundPayload, overrides);
 
     const refundAmount = toBalance(DEFAULT_PRINCIPAL).add(toBalance(DEFAULT_SURCHARGE));
     const makerAfter = await readNodeEntry(validatorPeer.base, makerPeer.wallet.address);
