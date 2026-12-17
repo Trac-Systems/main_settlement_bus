@@ -9,8 +9,39 @@ import nodeEntryUtils, { NODE_ENTRY_SIZE } from '../utils/nodeEntry.js';
 import nodeRoleUtils from '../utils/roles.js';
 import lengthEntryUtils from '../utils/lengthEntry.js';
 import { BALANCE_FEE, BALANCE_TO_STAKE, BALANCE_ZERO, toBalance, toTerm } from '../utils/balance.js';
+import { Status } from '../utils/transaction.js';
+
+/**
+ * @typedef {object} PreparedOperation
+ * @property {number} status
+ * @property {import('./ApplyChanges.js').ApplyChange[]} changes Ordered effects of one operation.
+ * @property {string} [reason]
+ * @property {string} [log] Optional transaction log for a successfully staged operation.
+ */
 
 export const sharedApply = baseState => class extends baseState {
+
+    /** @returns {PreparedOperation} */
+    _failApply(reason) {
+        return { status: Status.FAILURE, changes: [], reason };
+    }
+
+    /** @returns {PreparedOperation} */
+    _ignoreApply(reason) {
+        return { status: Status.IGNORE, changes: [], reason };
+    }
+
+    /**
+     * @param {PreparedOperation['changes']} changes
+     * @param {string} [log]
+     * @returns {PreparedOperation}
+     */
+    _successApply(changes, log) {
+        /** @type {PreparedOperation} */
+        const result = { status: Status.SUCCESS, changes };
+        if (log && this._config.enableTxApplyLogs) result.log = log;
+        return result;
+    }
 
     _validateConsensusConfigApply(consensusConfig) {
         if (!isBufferValid(consensusConfig?.sv, CONSENSUS_CONFIG_SCHEMA_VERSION_BYTE_LENGTH)) {

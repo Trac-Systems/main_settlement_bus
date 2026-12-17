@@ -2,13 +2,11 @@ import b4a from 'b4a';
 import { BATCH_SIZE, OperationType } from '../../../utils/constants.js';
 import { safeDecodeApplyOperation } from '../../../codecs/apply/applyOperationCodec.js';
 import transactionUtils, { Status } from '../utils/transaction.js';
+import { ChangeType, validChanges } from './ApplyChanges.js';
 
 const OVERSIZED_BATCH_PENALTY_MULTIPLIER = BATCH_SIZE;
 
 export const applyDispatcher = baseState => class extends baseState {
-
-    // ATTENTION: DO NOT USE METHODS ABOVE IN APPLY PART!
-    ///////////////////////////////APPLY////////////////////////////////////
 
     async _apply(nodes, view, base) {
         const batch = view.batch();
@@ -60,12 +58,16 @@ export const applyDispatcher = baseState => class extends baseState {
 
             if (handler) {
                 const result = await handler(op, view, base, node, batch, postApplyEvents);
-                if (result === Status.FAILURE) {
+                // Legacy handlers stage their own effects and return a numeric status.
+                const status = typeof result === 'number'
+                    ? result
+                    : await this._applyPreparedOperation(result, op.type, node.from.key, batch, base, postApplyEvents);
+                if (status === Status.FAILURE) {
                     invalidOperations++;
-                } else if (result === Status.IGNORE) {
+                } else if (status === Status.IGNORE) {
                     continue;
-                } else if (result !== Status.SUCCESS) {
-                    this._safeLogApply(`Unknown operation status: ${result}`, node.from.key);
+                } else if (status !== Status.SUCCESS) {
+                    this._safeLogApply(`Unknown operation status: ${status}`, node.from.key);
                     invalidOperations++;
                 }
             } else {
@@ -76,6 +78,50 @@ export const applyDispatcher = baseState => class extends baseState {
         if (invalidOperations > 0) {
             await this._validatorPenaltyApply(batchInvoker, batch, base, invalidOperations);
             this._safeLogApply(`Applied with ${invalidOperations} invalid operations.`)
+        }
+    }
+
+    async _applyPreparedOperation(result, type, writingKey, batch, base, postApplyEvents) {
+        if (result?.status !== Status.SUCCESS) {
+            if (result?.reason) this._safeLogApply(type, result.reason, writingKey);
+            return result?.status;
+        }
+
+        if (!validChanges(result.changes)) {
+            this._safeLogApply(type, 'Invalid prepared changes.', writingKey);
+            return Status.FAILURE;
+        }
+
+        await this._commitPreparedOperation(result.changes, batch, base, postApplyEvents);
+        if (result.log) console.info(result.log);
+        return Status.SUCCESS;
+    }
+
+    /**
+     * Stage one validated plan in order. A commit error must reach Autobase because
+     * the batch and membership may already contain part of this operation.
+     * @param {import('./SharedApply.js').PreparedOperation['changes']} changes
+     * @param {{ put(key: string, value: Buffer): Promise<void> }} batch
+     * @param {{ addWriter(key: Buffer, options: { isIndexer: boolean }): Promise<void>,
+     *           removeWriter(key: Buffer): Promise<void> }} base
+     * @param {Array<{type: string, args?: unknown[]}>} postApplyEvents
+     */
+    async _commitPreparedOperation(changes, batch, base, postApplyEvents) {
+        for (const change of changes) {
+            switch (change.type) {
+                case ChangeType.PUT:
+                    await batch.put(change.key, change.value);
+                    break;
+                case ChangeType.ADD_WRITER:
+                    await base.addWriter(change.key, { isIndexer: change.isIndexer });
+                    break;
+                case ChangeType.REMOVE_WRITER:
+                    await base.removeWriter(change.key);
+                    break;
+                case ChangeType.QUEUE_EVENT:
+                    postApplyEvents.push(change.event);
+                    break;
+            }
         }
     }
 
