@@ -132,11 +132,10 @@ export const sharedApply = baseState => class extends baseState {
      *
      * @param {Object} batch - The current Hyperbee batch instance used for reading state.
      * @param {string} writingKey - The writing key in hex string format.
-     * @returns {Buffer|null} The address buffer assigned to the writing key, or null if not registered.
+     * @returns {Promise<Buffer|null>} Address assigned to the writing key, or null if unregistered.
      */
     async _getRegisteredWriterKeyApply(batch, writingKey) {
-        const entry = await batch.get(EntryType.WRITER_ADDRESS + writingKey);
-        return deepCopyBuffer(entry?.value)
+        return this._getEntryApply(EntryType.WRITER_ADDRESS + writingKey, batch);
     }
 
     async _isApplyInitalizationDisabled(batch) {
