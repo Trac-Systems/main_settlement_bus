@@ -10,8 +10,9 @@ import nodeEntryUtils from '../../../../src/core/state/utils/nodeEntry.js';
 import { applyStateMessageFactory } from '../../../../src/messages/state/applyStateMessageFactory.js';
 import { Status } from '../../../../src/core/state/utils/transaction.js';
 import { ChangeType, putChange } from '../../../../src/core/state/contracts/ApplyChanges.js';
-import { safeEncodeApplyOperation } from '../../../../src/codecs/apply/applyOperationCodec.js';
+import { safeDecodeApplyOperation, safeEncodeApplyOperation } from '../../../../src/codecs/apply/applyOperationCodec.js';
 import { CustomEventType, EntryType, OperationType } from '../../../../src/utils/constants.js';
+import { setupAddWriterScenario, buildAddWriterPayload, buildRemoveWriterPayload, selectWriterPeer } from './addWriter/addWriterScenarioHelpers.js';
 
 async function openState(t, wallet, store = null) {
     if (!store) [store] = await createStores(1, t);
@@ -155,4 +156,79 @@ test('Apply checks the entire change list before staging any effects', async t =
     t.is(await apply(state._successApply(plan)), Status.SUCCESS);
     t.alike(calls, [['add', key, { isIndexer: false }], 'first', ['remove', key], 'last']);
     t.alike(events, [event]);
+});
+
+test('A late writer preparation failure leaves the signed operation available for retry in the same batch', async t => {
+    const context = await setupAddWriterScenario(t);
+    const { state, base } = context.adminBootstrap;
+    const add = await buildAddWriterPayload(context);
+    const remove = await buildRemoveWriterPayload(context);
+    const start = base.view.core.length;
+    const stake = sinon.stub(state, '_stakeBalanceApply').callThrough();
+    const withdraw = sinon.stub(state, '_withdrawStakedBalanceApply').callThrough();
+    const commit = sinon.spy(state, '_commitPreparedOperation');
+    const penalty = sinon.spy(state, '_validatorPenaltyApply');
+    try {
+        stake.onFirstCall().returns(b4a.alloc(1));
+        withdraw.onFirstCall().returns(b4a.alloc(1));
+        await base.append([add, add, remove, remove]);
+        await base.update();
+        t.ok(stake.calledTwice && withdraw.calledTwice, 'both retries reach the final account update');
+        t.ok(commit.calledTwice, 'only the retries change membership');
+        t.ok(penalty.calledOnce);
+        t.is(penalty.firstCall.args[3], 2, 'both failed preparations are counted');
+    } finally {
+        stake.restore();
+        withdraw.restore();
+        commit.restore();
+        penalty.restore();
+    }
+    t.is(base.view.core.length - start, 9);
+    for (const payload of [add, remove]) {
+        const tx = safeDecodeApplyOperation(payload).rao.tx.toString('hex');
+        t.alike((await base.view.get(tx)).value, payload);
+    }
+});
+
+test('ADD_WRITER and REMOVE_WRITER in one batch see consecutive roles and defer UNWRITABLE', async t => {
+    const context = await setupAddWriterScenario(t);
+    const { state, base } = context.adminBootstrap;
+    const writer = selectWriterPeer(context);
+    const writerKey = writer.base.local.key;
+    const add = await buildAddWriterPayload(context);
+    const remove = await buildRemoveWriterPayload(context);
+    const start = base.view.core.length;
+    const events = [];
+    state.on(CustomEventType.UNWRITABLE, key => events.push(key));
+    const apply = sinon.spy(state, '_applyNodes');
+    const commit = sinon.spy(state, '_commitPreparedOperation');
+    try {
+        await base.append([add, remove]);
+        await base.update();
+        t.ok(apply.calledOnce, 'one batch');
+        t.ok(commit.calledTwice, 'one plan for each node');
+        const added = commit.firstCall.args[0];
+        const removed = commit.secondCall.args[0];
+        t.alike(added[0], { type: ChangeType.ADD_WRITER, key: writerKey, isIndexer: false });
+        t.alike(removed[0], { type: ChangeType.REMOVE_WRITER, key: writerKey });
+        t.is(removed[4].type, ChangeType.QUEUE_EVENT);
+    } finally {
+        apply.restore();
+        commit.restore();
+    }
+
+    const length = base.view.core.length;
+    t.is(length - start, 9, 'six puts to add the writer and three to remove it');
+    t.ok((await base.system.get(writerKey)).isRemoved);
+    t.absent(nodeEntryUtils.decode((await base.view.get(writer.wallet.address)).value).isWriter);
+    // This harness binds the apply handler to a separate base, so drive signed updates explicitly.
+    state.handleViewUpdate(length - 1);
+    t.alike(events, [], 'the writer is not notified while the view is unsigned');
+    state.handleViewUpdate(length);
+    state.handleViewUpdate(length);
+    t.alike(events, [tracCryptoApi.address.decodeSafe(writer.wallet.address)], 'one event after confirmation');
+
+    await context.sync();
+    t.alike(await writer.base.view.core.treeHash(), await base.view.core.treeHash());
+    t.alike(await writer.base.system.core.treeHash(), await base.system.core.treeHash());
 });
