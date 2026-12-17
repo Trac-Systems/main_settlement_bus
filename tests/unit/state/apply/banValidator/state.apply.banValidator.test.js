@@ -1,4 +1,5 @@
 import banValidatorHappyPathScenario from './banValidatorHappyPathScenario.js';
+import banValidatorChangesScenario from './banValidatorChangesScenario.js';
 import banValidatorWhitelistedNonWriterScenario from './banValidatorWhitelistedNonWriterScenario.js';
 import banValidatorWhitelistedZeroBalanceScenario from './banValidatorWhitelistedZeroBalanceScenario.js';
 import banValidatorSequentialBansScenario from './banValidatorSequentialBansScenario.js';
@@ -39,6 +40,7 @@ import banValidatorWithdrawFailureScenario from './banValidatorWithdrawFailureSc
 import { applyWithRequesterEntryCorruption } from '../addWriter/addWriterScenarioHelpers.js';
 
 banValidatorHappyPathScenario();
+banValidatorChangesScenario();
 banValidatorWhitelistedNonWriterScenario();
 banValidatorWhitelistedZeroBalanceScenario();
 banValidatorSequentialBansScenario();
