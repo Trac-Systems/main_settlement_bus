@@ -10,6 +10,7 @@ await import('./epochs/appenderMembership.test.js');
 await import('./epochs/appendCoordinationNetwork.test.js');
 await import('./membership/quorumRefresh.test.js');
 await import('./membership/indexerChannelPromotion.test.js');
+await import('./membership/indexerFastForward.test.js');
 await import('./replication/consensusChannelLifecycle.test.js');
 await import('./replication/consensusHandshake.test.js');
 await import('./replication/consensusConnectionRecovery.test.js');

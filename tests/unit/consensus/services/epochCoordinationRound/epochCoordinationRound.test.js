@@ -103,6 +103,22 @@ test('an absent epoch finishes the round without starting consensus work', async
     t.absent(context.operations.calculateVDF.called);
 });
 
+test('a local demotion during epoch loading skips the VDF and proof proposal', async t => {
+    const context = setupRound();
+    t.teardown(context.closeRounds);
+    const next = sinon.spy();
+    context.state.getSignedConsensusConfig.callsFake(async () => {
+        context.state.isIndexer.returns(false);
+        return { configData: { difficulty: 100, discriminantBitSize: 2048 } };
+    });
+    await context.runRound(next);
+
+    t.ok(context.state.getSignedConsensusConfig.called);
+    t.absent(context.operations.calculateVDF.called);
+    t.absent(context.operations.createProofProposal.called);
+    t.ok(next.calledOnceWith(CONFIG.epochInterval));
+});
+
 test('quorum and approvers use the same membership read for an attempt', async t => {
     const context = setupRound({
         stateOverrides: { getIndexersEntry: sinon.stub().resolves(makeIndexers(3)) },
