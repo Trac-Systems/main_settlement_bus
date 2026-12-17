@@ -12,14 +12,29 @@ export const applyDispatcher = baseState => class extends baseState {
 
     async _apply(nodes, view, base) {
         const batch = view.batch();
-        const batchInvoker = nodes[0].from.key;
         const postApplyEvents = [];
 
+        try {
+            await this._applyNodes(nodes, view, base, batch, postApplyEvents);
+            await batch.flush();
+        } finally {
+            await batch.close();
+        }
+
+        if (postApplyEvents.length !== 0) {
+            try {
+                this._stateEventQueue.enqueue(postApplyEvents, view.core.length);
+            } catch (error) {
+                this._safeLogApply('StateEventQueue', `Failed to queue post apply events: ${String(error)}`);
+            }
+        }
+    }
+
+    async _applyNodes(nodes, view, base, batch, postApplyEvents) {
+        const batchInvoker = nodes[0].from.key;
 
         if (nodes.length > BATCH_SIZE) {
             await this._validatorPenaltyApply(batchInvoker, batch, base, OVERSIZED_BATCH_PENALTY_MULTIPLIER);
-            await batch.flush();
-            await batch.close();
             return;
         }
 
@@ -61,17 +76,6 @@ export const applyDispatcher = baseState => class extends baseState {
         if (invalidOperations > 0) {
             await this._validatorPenaltyApply(batchInvoker, batch, base, invalidOperations);
             this._safeLogApply(`Applied with ${invalidOperations} invalid operations.`)
-        }
-
-        await batch.flush();
-        await batch.close();
-
-        if (postApplyEvents.length !== 0) {
-            try {
-                this._stateEventQueue.enqueue(postApplyEvents, view.core.length);
-            } catch (error) {
-                this._safeLogApply('StateEventQueue', `Failed to queue post apply events: ${String(error)}`);
-            }
         }
     }
 
