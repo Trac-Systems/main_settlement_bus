@@ -1,15 +1,19 @@
 import test from 'brittle';
+import sinon from 'sinon';
 import { safeDecodeApplyOperation } from '../../../../src/codecs/apply/applyOperationCodec.js';
+import { ChangeType, validChanges } from '../../../../src/core/state/contracts/ApplyChanges.js';
 import { $TNK } from '../../../../src/core/state/utils/balance.js';
 import nodeEntryUtils from '../../../../src/core/state/utils/nodeEntry.js';
 import { Status } from '../../../../src/core/state/utils/transaction.js';
-import { EntryType } from '../../../../src/utils/constants.js';
+import { CustomEventType, EntryType } from '../../../../src/utils/constants.js';
 import { assertPreparedWrites, prepareOperation } from './common/prepareOperation.js';
 import { setupBalanceInitializationScenario, buildBalanceInitializationPayload } from './balanceInitialization/balanceInitializationScenarioHelpers.js';
 import { buildDisableInitializationPayload } from './disableInitialization/disableInitializationScenarioHelpers.js';
 import { buildBootstrapDeploymentPayload } from './bootstrapDeployment/bootstrapDeploymentScenarioHelpers.js';
 import { setupTransferScenario, buildTransferPayload } from './transfer/transferScenarioHelpers.js';
 import { buildTxOperationPayload } from './txOperation/txOperationScenarioHelpers.js';
+import { setupSetGenesisEpochScenario, buildSetGenesisEpochPayload } from './setGenesisEpoch/setGenesisEpochScenarioHelpers.js';
+import { buildSetConsensusConfigPayload } from './setConsensusConfig/setConsensusConfigScenarioHelpers.js';
 
 test('Balance initialization observes a disable earlier in the same batch', async t => {
     const context = await setupBalanceInitializationScenario(t);
@@ -86,4 +90,47 @@ test('A TX can use a deployment from the same batch and is charged only once', a
     });
     await context.sync();
     t.alike(await broadcasterPeer.base.view.core.treeHash(), await base.view.core.treeHash());
+});
+
+test('Genesis and consensus config changes stay unpublished if the batch fails to flush', async t => {
+    const context = await setupSetGenesisEpochScenario(t);
+    const peer = context.adminBootstrap;
+    const { state, base, wallet } = peer;
+    const genesis = await buildSetGenesisEpochPayload(context);
+    const config = await buildSetConsensusConfigPayload(context);
+    const events = [];
+    for (const type of [CustomEventType.GENESIS_EPOCH_CREATED, CustomEventType.CONSENSUS_CONFIG_CHANGED]) {
+        state.on(type, () => events.push(type));
+    }
+
+    const first = await prepareOperation(peer, genesis);
+    t.is(first.status, Status.SUCCESS);
+    t.ok(validChanges(first.changes));
+    t.alike(first.changes.at(-1), {
+        type: ChangeType.QUEUE_EVENT,
+        event: { type: CustomEventType.GENESIS_EPOCH_CREATED, args: [{ epoch: 0n, proposerAddress: wallet.address }] }
+    });
+    const staged = new Map(first.changes.slice(0, -1).map(({ key, value }) => [key, value]));
+    const second = await prepareOperation(peer, config, staged);
+    t.is(second.status, Status.SUCCESS);
+    t.ok(validChanges(second.changes));
+    t.alike(second.changes.at(-1), {
+        type: ChangeType.QUEUE_EVENT, event: { type: CustomEventType.CONSENSUS_CONFIG_CHANGED, args: [] }
+    });
+    t.alike(events, [], 'preparation is silent');
+
+    const writes = new Map();
+    const batch = {
+        get: async key => writes.has(key) ? { value: writes.get(key) } : base.view.get(key),
+        put: async (key, value) => writes.set(key, value),
+        flush: async () => { throw new Error('test flush failure'); },
+        close: sinon.stub().resolves()
+    };
+    const nodes = [genesis, config].map(value => ({ value, from: { key: base.local.key } }));
+    const view = { batch: () => batch, core: base.view.core };
+    await t.exception(() => state.applyHandler(nodes, view, { system: base.system }), /test flush failure/);
+    t.ok(batch.close.calledOnce);
+    t.ok(writes.has(EntryType.CONSENSUS_CONFIG_RECORD + 1), 'the second operation saw genesis');
+    state.handleViewUpdate(Number.MAX_SAFE_INTEGER);
+    t.alike(events, [], 'failed flush leaves no pending events');
 });
