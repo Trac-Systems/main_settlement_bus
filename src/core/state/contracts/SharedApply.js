@@ -391,6 +391,6 @@ export const sharedApply = baseState => class extends baseState {
         }
         const decodedNewLicenseLength = lengthEntryUtils.decodeBE(newLicenseLength);
 
-        return { newLicenseLength, decodedNewLicenseLength };
+        return { newLicenseLength, decodedNewLicenseLength, id: decodedNewLicenseLength, value: newLicenseLength };
     }
 };
