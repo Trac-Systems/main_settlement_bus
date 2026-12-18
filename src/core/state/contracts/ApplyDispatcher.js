@@ -2,24 +2,37 @@ import b4a from 'b4a';
 import { BATCH_SIZE, OperationType } from '../../../utils/constants.js';
 import { safeDecodeApplyOperation } from '../../../codecs/apply/applyOperationCodec.js';
 import transactionUtils, { Status } from '../utils/transaction.js';
+import { ChangeType, validChanges } from './ApplyChanges.js';
 
 const OVERSIZED_BATCH_PENALTY_MULTIPLIER = BATCH_SIZE;
 
-export const applyDispatcher = baseState => class extends baseState {
-
-    // ATTENTION: DO NOT USE METHODS ABOVE IN APPLY PART!
-    ///////////////////////////////APPLY////////////////////////////////////
+export const applyDispatcher = baseState => class extends /** @type {ApplyBase} */ (baseState) {
 
     async _apply(nodes, view, base) {
         const batch = view.batch();
-        const batchInvoker = nodes[0].from.key;
         const postApplyEvents = [];
 
+        try {
+            await this._applyNodes(nodes, view, base, batch, postApplyEvents);
+            await batch.flush();
+        } finally {
+            await batch.close();
+        }
+
+        if (postApplyEvents.length !== 0) {
+            try {
+                this._stateEventQueue.enqueue(postApplyEvents, view.core.length);
+            } catch (error) {
+                this._safeLogApply('StateEventQueue', `Failed to queue post apply events: ${String(error)}`);
+            }
+        }
+    }
+
+    async _applyNodes(nodes, view, base, batch, postApplyEvents) {
+        const batchInvoker = nodes[0].from.key;
 
         if (nodes.length > BATCH_SIZE) {
-            await this._validatorPenaltyApply(batchInvoker, batch, base, OVERSIZED_BATCH_PENALTY_MULTIPLIER);
-            await batch.flush();
-            await batch.close();
+            await this._validatorPenaltyApply(batchInvoker, batch, base, OVERSIZED_BATCH_PENALTY_MULTIPLIER, postApplyEvents);
             return;
         }
 
@@ -44,13 +57,14 @@ export const applyDispatcher = baseState => class extends baseState {
             const handler = this._getApplyOperationHandler(op.type);
 
             if (handler) {
-                const result = await handler(op, view, base, node, batch, postApplyEvents);
-                if (result === Status.FAILURE) {
+                const result = await handler(op, view, base, node, batch);
+                const status = await this._applyPreparedOperation(result, op.type, node.from.key, batch, base, postApplyEvents);
+                if (status === Status.FAILURE) {
                     invalidOperations++;
-                } else if (result === Status.IGNORE) {
+                } else if (status === Status.IGNORE) {
                     continue;
-                } else if (result !== Status.SUCCESS) {
-                    this._safeLogApply(`Unknown operation status: ${result}`, node.from.key);
+                } else if (status !== Status.SUCCESS) {
+                    this._safeLogApply(`Unknown operation status: ${status}`, node.from.key);
                     invalidOperations++;
                 }
             } else {
@@ -59,18 +73,56 @@ export const applyDispatcher = baseState => class extends baseState {
             }
         }
         if (invalidOperations > 0) {
-            await this._validatorPenaltyApply(batchInvoker, batch, base, invalidOperations);
+            await this._validatorPenaltyApply(batchInvoker, batch, base, invalidOperations, postApplyEvents);
             this._safeLogApply(`Applied with ${invalidOperations} invalid operations.`)
         }
+    }
 
-        await batch.flush();
-        await batch.close();
+    async _validatorPenaltyApply(writingKey, batch, base, invalidOperations, postApplyEvents) {
+        const result = await this._prepareValidatorPenalty(writingKey, batch, invalidOperations);
+        return this._applyPreparedOperation(result, 'ValidatorPenalty', writingKey, batch, base, postApplyEvents);
+    }
 
-        if (postApplyEvents.length !== 0) {
-            try {
-                this._stateEventQueue.enqueue(postApplyEvents, view.core.length);
-            } catch (error) {
-                this._safeLogApply('StateEventQueue', `Failed to queue post apply events: ${String(error)}`);
+    async _applyPreparedOperation(result, type, writingKey, batch, base, postApplyEvents) {
+        if (result?.status !== Status.SUCCESS) {
+            if (result?.reason) this._safeLogApply(type, result.reason, writingKey);
+            return result?.status;
+        }
+
+        if (!validChanges(result.changes)) {
+            this._safeLogApply(type, 'Invalid prepared changes.', writingKey);
+            return Status.FAILURE;
+        }
+
+        await this._commitPreparedOperation(result.changes, batch, base, postApplyEvents);
+        if (result.log) console.info(result.log);
+        return Status.SUCCESS;
+    }
+
+    /**
+     * Stage one validated plan in order. A commit error must reach Autobase because
+     * the batch and membership may already contain part of this operation.
+     * @param {import('./SharedApply.js').PreparedOperation['changes']} changes
+     * @param {{ put(key: string, value: Buffer): Promise<void> }} batch
+     * @param {{ addWriter(key: Buffer, options: { isIndexer: boolean }): Promise<void>,
+     *           removeWriter(key: Buffer): Promise<void> }} base
+     * @param {Array<{type: string, args?: unknown[]}>} postApplyEvents
+     */
+    async _commitPreparedOperation(changes, batch, base, postApplyEvents) {
+        for (const change of changes) {
+            switch (change.type) {
+                case ChangeType.PUT:
+                    await batch.put(change.key, change.value);
+                    break;
+                case ChangeType.ADD_WRITER:
+                    await base.addWriter(change.key, { isIndexer: change.isIndexer });
+                    break;
+                case ChangeType.REMOVE_WRITER:
+                    await base.removeWriter(change.key);
+                    break;
+                case ChangeType.QUEUE_EVENT:
+                    postApplyEvents.push(change.event);
+                    break;
             }
         }
     }
@@ -100,3 +152,35 @@ export const applyDispatcher = baseState => class extends baseState {
         return handlers[type] || null;
     }
 };
+
+/**
+ * @template {(baseState: any) => new (...args: any[]) => any} Mixin
+ * @typedef {InstanceType<ReturnType<Mixin>>} MixinMethods
+ */
+
+/**
+ * State.js composes these mixins at runtime. Reference their methods directly
+ * so editors can resolve each handler without exposing StateApi to apply.
+ *
+ * @typedef {MixinMethods<typeof import('./SharedApply.js').sharedApply> &
+ *     MixinMethods<typeof import('./initialization/handleApplyInitializeBalanceOperation.js').handleApplyInitializeBalanceOperation> &
+ *     MixinMethods<typeof import('./initialization/handleApplyDisableBalanceInitializationOperation.js').handleApplyDisableBalanceInitializationOperation> &
+ *     MixinMethods<typeof import('./admin/handleApplyAddAdminOperation.js').handleApplyAddAdminOperation> &
+ *     MixinMethods<typeof import('./admin/handleApplyAppendWhitelistOperation.js').handleApplyAppendWhitelistOperation> &
+ *     MixinMethods<typeof import('./membership/handleApplyAddWriterOperation.js').handleApplyAddWriterOperation> &
+ *     MixinMethods<typeof import('./membership/handleApplyRemoveWriterOperation.js').handleApplyRemoveWriterOperation> &
+ *     MixinMethods<typeof import('./admin/handleApplyAdminRecoveryOperation.js').handleApplyAdminRecoveryOperation> &
+ *     MixinMethods<typeof import('./membership/handleApplyAddIndexerOperation.js').handleApplyAddIndexerOperation> &
+ *     MixinMethods<typeof import('./membership/handleApplyRemoveIndexerOperation.js').handleApplyRemoveIndexerOperation> &
+ *     MixinMethods<typeof import('./membership/handleApplyBanValidatorOperation.js').handleApplyBanValidatorOperation> &
+ *     MixinMethods<typeof import('./deployments/handleApplyBootstrapDeploymentOperation.js').handleApplyBootstrapDeploymentOperation> &
+ *     MixinMethods<typeof import('./transactions/handleApplyTxOperation.js').handleApplyTxOperation> &
+ *     MixinMethods<typeof import('./transactions/handleApplyTransferOperation.js').handleApplyTransferOperation> &
+ *     MixinMethods<typeof import('./consensus/handleApplySetEpochOperation.js').handleApplySetEpochOperation> &
+ *     MixinMethods<typeof import('./consensus/handleApplySetGenesisEpoch.js').handleApplySetGenesisEpoch> &
+ *     MixinMethods<typeof import('./consensus/handleApplySetConsensusConfig.js').handleApplySetConsensusConfig> &
+ *     MixinMethods<typeof import('./htlc/handleApplyHtlcLockOperation.js').handleApplyHtlcLockOperation> &
+ *     MixinMethods<typeof import('./htlc/handleApplyHtlcClaimOperation.js').handleApplyHtlcClaimOperation> &
+ *     MixinMethods<typeof import('./htlc/handleApplyHtlcRefundOperation.js').handleApplyHtlcRefundOperation>} ApplyMethods
+ * @typedef {new (...args: any[]) => ApplyMethods} ApplyBase
+ */

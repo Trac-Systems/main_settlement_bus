@@ -38,14 +38,10 @@ export function createTransferFeeGuardScenario({
 
             const patchResult = await applyPatch({ context, node, decoded, requesterAddressString });
             const cleanup = typeof patchResult === 'function' ? patchResult : patchResult?.cleanup;
-            const skipAppend = !!patchResult?.skipAppend;
-
             try {
-                if (!skipAppend) {
-                    await node.base.append(invalidPayload);
-                    await node.base.update();
-                    await eventFlush();
-                }
+                await node.base.append(invalidPayload);
+                await node.base.update();
+                await eventFlush();
             } finally {
                 if (typeof cleanup === 'function') {
                     await cleanup();

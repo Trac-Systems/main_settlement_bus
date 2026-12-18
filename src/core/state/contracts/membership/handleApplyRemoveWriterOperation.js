@@ -1,276 +1,107 @@
 import b4a from 'b4a';
 import { CustomEventType, OperationType } from '../../../../utils/constants.js';
-import tracCryptoApi from 'trac-crypto-api';
-import { createMessage, NULL_BUFFER } from '../../../../utils/buffer.js';
-import addressUtils from '../../utils/address.js';
+import { isBufferValid } from '../../../../utils/buffer.js';
 import nodeEntryUtils from '../../utils/nodeEntry.js';
 import nodeRoleUtils from '../../utils/roles.js';
-import { Status } from '../../utils/transaction.js';
 import { BALANCE_FEE, PERCENT_75, toBalance } from '../../utils/balance.js';
+import { Status } from '../../utils/transaction.js';
+import { ChangeType, putChange } from '../ApplyChanges.js';
+import { validateWriterOperation } from './validateWriterOperation.js';
 
 export const handleApplyRemoveWriterOperation = baseState => class extends baseState {
 
+    /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
     async _handleApplyRemoveWriterOperation(op, view, base, node, batch) {
-        if (!this._stateValidationSchema.validateRoleAccessOperation(op)) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Contract schema validation failed.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        // if transaction is not complete, do not process it.
-        if (!Object.hasOwn(op.rao, "vs") || !Object.hasOwn(op.rao, "va") || !Object.hasOwn(op.rao, "vn")) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Operation is not complete.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        // for additional security, nonces should be different.
-        if (b4a.equals(op.rao.in, op.rao.vn)) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Nonces should not be the same.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        // addresses should be different.
-        if (b4a.equals(op.address, op.rao.va)) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Addresses should be different.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        // signatures should be different.
-        if (b4a.equals(op.rao.is, op.rao.vs)) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Signatures should be different.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        // Extract and validate the network address
-        const requesterAddress = op.address;
-        const requesterAddressString = addressUtils.bufferToAddress(requesterAddress, this._config.addressPrefix);
-        if (requesterAddressString === null) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Requester address is invalid.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        // Validate requester public key
-        const requesterPublicKey = tracCryptoApi.address.decodeSafe(requesterAddressString);
-        if (b4a.equals(requesterPublicKey, NULL_BUFFER)) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Error while decoding requester public key.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        // verify requester signature
-        const requesterMessage = createMessage(
-            this._config.networkId,
-            op.rao.txv,
-            op.rao.iw,
-            op.rao.in,
-            OperationType.REMOVE_WRITER
-        );
-        if (requesterMessage.length === 0) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Invalid requester message.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        // compare hashes
-        const hash = await tracCryptoApi.hash.blake3Safe(requesterMessage);
-        if (!b4a.equals(hash, op.rao.tx)) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Message hash does not match the tx_hash.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        const isRequesterMessageVerifed = tracCryptoApi.signature.verify(op.rao.is, op.rao.tx, requesterPublicKey);
-        const txHashHexString = op.rao.tx.toString('hex');
-        if (!isRequesterMessageVerifed) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Failed to verify message signature.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        // verify validator signature
-        const validatorAddress = op.rao.va;
-        const validatorAddressString = addressUtils.bufferToAddress(validatorAddress, this._config.addressPrefix);
-        if (validatorAddressString === null) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Failed to verify validator address.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        // validate validator public key
-        const validatorPublicKey = tracCryptoApi.address.decodeSafe(validatorAddressString);
-        if (b4a.equals(validatorPublicKey, NULL_BUFFER)) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Failed to decode validator public key.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        // recreate validator message
-        const validatorMessage = createMessage(
-            this._config.networkId,
-            op.rao.tx,
-            op.rao.vn,
-            OperationType.REMOVE_WRITER
-        );
-        if (validatorMessage.length === 0) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Invalid validator message.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        const validatorHash = await tracCryptoApi.hash.blake3Safe(validatorMessage);
-        const isValidatorMessageVerifed = tracCryptoApi.signature.verify(op.rao.vs, validatorHash, validatorPublicKey);
-        if (!isValidatorMessageVerifed) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Failed to verify validator message signature.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        // verify tx validity - prevent deferred execution attack
-        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
-        if (indexersSequenceState === null) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Indexer sequence state is invalid.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        if (!b4a.equals(op.rao.txv, indexersSequenceState)) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Transaction was not executed.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        const validatorEntryBuffer = await this._getEntryApply(validatorAddressString, batch);
-
-        // Validator consistency checks
-        const isValidatorValid = await this._isValidatorValidApply(validatorEntryBuffer, node, op);
-        if (!isValidatorValid) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Validator consistency check failed.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        // anti-replay attack
-        const opEntry = await this._getEntryApply(txHashHexString, batch);
-        if (opEntry !== null) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Operation has already been applied.", node.from.key)
-            return Status.IGNORE;
-        };
-
-        // Proceed to remove the writer role from the node
-        const removeWriterResult = await this._removeWriter(op, base, node, batch, txHashHexString, requesterAddressString, requesterAddress, validatorAddressString, validatorEntryBuffer);
-        if (removeWriterResult === null) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Failed to remove writer.", node.from.key)
-            return Status.FAILURE;
+        const validation = await validateWriterOperation(this, OperationType.REMOVE_WRITER, op, base, node, batch);
+        if (validation.status !== Status.SUCCESS) {
+            return validation;
         }
 
-        if (removeWriterResult === Status.IGNORE) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Remove writer operation ignored.", node.from.key)
-            return Status.IGNORE;
-        }
+        const { requesterAddressString, requesterPublicKey, validatorAddressString, validatorEntryBuffer, txHashHexString } = validation;
 
-        return Status.SUCCESS;
-    }
-
-    async _removeWriter(op, base, node, batch, txHashHexString, requesterAddressString, requesterAddress, validatorAddressString, validatorEntryBuffer) {
-
-        // Fetch the node entry for the given address
         const requesterNodeEntry = await this._getEntryApply(requesterAddressString, batch);
         if (requesterNodeEntry === null) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Failed to verify requester node entry.", node.from.key)
-            return null;
-        };
+            return this._failApply("Failed to remove writer. Failed to verify requester node entry.");
+        }
 
         const decodedNodeEntry = nodeEntryUtils.decode(requesterNodeEntry);
         if (decodedNodeEntry === null) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Failed to decode requester node entry.", node.from.key)
-            return null;
-        };
+            return this._failApply("Failed to remove writer. Failed to decode requester node entry.");
+        }
 
-        // Check if the node is a writer or an indexer
-        const isNodeWriter = decodedNodeEntry.isWriter;
-        const isNodeIndexer = decodedNodeEntry.isIndexer;
+        if (decodedNodeEntry.isIndexer || !decodedNodeEntry.isWriter) {
+            return this._failApply("Failed to remove writer. Node has to be a writer, and cannot be an indexer.");
+        }
 
-        if (isNodeIndexer || !isNodeWriter) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Node has to be a writer, and cannot be an indexer.", node.from.key)
-            return null;
-        };
-
-        /**
-         * Ensure that:
-         * 1) writer key exists in registry (we can not unregister something that was not registered),
-         * 2) matches the one in node entry ,
-         * 3) belongs to the requester - this prevents unauthorized key removal
-         */
-        const writerKeyHasBeenRegistered = await this._getRegisteredWriterKeyApply(batch, op.rao.iw.toString('hex'))
-        if (writerKeyHasBeenRegistered === null ||
+        // The key must match both the account and its registered owner.
+        const writerKeyHex = op.rao.iw.toString('hex');
+        const registeredOwner = await this._getRegisteredWriterKeyApply(batch, writerKeyHex);
+        if (registeredOwner === null ||
             !b4a.equals(op.rao.iw, decodedNodeEntry.wk) ||
-            !b4a.equals(writerKeyHasBeenRegistered, requesterAddress)
+            !b4a.equals(registeredOwner, op.address)
         ) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Writer key must be registered, match node's current key, and belong to the requester.", node.from.key)
-            return null;
+            return this._failApply("Failed to remove writer. Writer key must be registered, match node's current key, and belong to the requester.");
         }
 
         // Charging fee from the requester
         const requesterBalance = toBalance(decodedNodeEntry.balance);
         if (requesterBalance === null) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Invalid requester balance.", node.from.key)
-            return null;
-        };
+            return this._failApply("Failed to remove writer. Invalid requester balance.");
+        }
 
         if (!requesterBalance.greaterThanOrEquals(BALANCE_FEE)) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Insufficient requester balance.", node.from.key)
-            return Status.IGNORE;
-        };
+            return this._ignoreApply("Insufficient requester balance. Remove writer operation ignored.");
+        }
 
         const updatedBalance = requesterBalance.sub(BALANCE_FEE);
         if (updatedBalance === null) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Failed to apply fee to requester balance.", node.from.key)
-            return null;
-        };
+            return this._failApply("Failed to remove writer. Failed to apply fee to requester balance.");
+        }
 
         // Downgrade role from WRITER to WHITELISTED and deduct the fee from the requester's balance
         const updatedNodeEntry = nodeEntryUtils.setRole(requesterNodeEntry, nodeRoleUtils.NodeRole.WHITELISTED);
         if (updatedNodeEntry === null) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Failed to update node entry role.", node.from.key)
-            return null;
-        };
+            return this._failApply("Failed to remove writer. Failed to update node entry role.");
+        }
         const chargedNodeEntry = updatedBalance.update(updatedNodeEntry);
         if (chargedNodeEntry === null) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Failed to update node balance.", node.from.key)
-            return null;
-        };
-
-        // Validator reward logic
-        const decodedValidatorEntry = nodeEntryUtils.decode(validatorEntryBuffer);
-        if (decodedValidatorEntry === null) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Failed to decode validator node entry.", node.from.key)
-            return null;
-        };
-
-        const validatorBalance = toBalance(decodedValidatorEntry.balance)
-        if (validatorBalance === null) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Invalid validator balance.", node.from.key)
-            return null;
-        };
-
-        const validatorNewBalance = validatorBalance.add(BALANCE_FEE.percentage(PERCENT_75))
-        if (validatorNewBalance === null) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Failed to transfer fee to validator balance.", node.from.key)
-            return null;
-        };
-
-        const updateValidatorEntry = validatorNewBalance.update(validatorEntryBuffer)
-        if (updateValidatorEntry === null) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Failed to update validator balance.", node.from.key)
-            return null;
-        };
-
-        const finalRequesterNodeEntry = this._withdrawStakedBalanceApply(chargedNodeEntry, node);
-        if (finalRequesterNodeEntry === null) {
-            this._safeLogApply(OperationType.REMOVE_WRITER, "Failed to unstake balance for writer.", node.from.key)
-            return null;
-        };
-
-        // Remove the writer role and update the state
-        await base.removeWriter(decodedNodeEntry.wk);
-        await batch.put(requesterAddressString, finalRequesterNodeEntry);
-
-        // Reward the validator
-        await batch.put(validatorAddressString, updateValidatorEntry);
-        await batch.put(txHashHexString, node.value);
-
-        if (this._config.enableTxApplyLogs) {
-            console.info(`Writer removed: addr:wk:tx - ${requesterAddressString}:${op.rao.iw.toString('hex')}:${txHashHexString}`);
+            return this._failApply("Failed to remove writer. Failed to update node balance.");
         }
 
-        this._emitEvent(CustomEventType.UNWRITABLE, tracCryptoApi.address.decodeSafe(requesterAddressString))
+        // Reward the validator.
+        const decodedValidatorEntry = nodeEntryUtils.decode(validatorEntryBuffer);
+        if (decodedValidatorEntry === null) {
+            return this._failApply("Failed to remove writer. Failed to decode validator node entry.");
+        }
+
+        const validatorBalance = toBalance(decodedValidatorEntry.balance);
+        if (validatorBalance === null) {
+            return this._failApply("Failed to remove writer. Invalid validator balance.");
+        }
+
+        const validatorNewBalance = validatorBalance.add(BALANCE_FEE.percentage(PERCENT_75));
+        if (validatorNewBalance === null) {
+            return this._failApply("Failed to remove writer. Failed to transfer fee to validator balance.");
+        }
+
+        const updatedValidatorEntry = validatorNewBalance.update(validatorEntryBuffer);
+        if (!isBufferValid(updatedValidatorEntry, nodeEntryUtils.NODE_ENTRY_SIZE)) {
+            return this._failApply("Failed to remove writer. Failed to update validator balance.");
+        }
+
+        const finalRequesterNodeEntry = this._withdrawStakedBalanceApply(chargedNodeEntry, node);
+        if (!isBufferValid(finalRequesterNodeEntry, nodeEntryUtils.NODE_ENTRY_SIZE)) {
+            return this._failApply("Failed to remove writer. Failed to unstake balance for writer.");
+        }
+
+        /** @type {import('../ApplyChanges.js').ApplyChange[]} */
+        const changes = [
+            { type: ChangeType.REMOVE_WRITER, key: decodedNodeEntry.wk },
+            putChange(requesterAddressString, finalRequesterNodeEntry),
+            putChange(validatorAddressString, updatedValidatorEntry),
+            putChange(txHashHexString, node.value),
+            { type: ChangeType.QUEUE_EVENT, event: { type: CustomEventType.UNWRITABLE, args: [requesterPublicKey] } }
+        ];
+        return this._successApply(changes, `Writer removed: addr:wk:tx - ${requesterAddressString}:${writerKeyHex}:${txHashHexString}`);
     }
 };

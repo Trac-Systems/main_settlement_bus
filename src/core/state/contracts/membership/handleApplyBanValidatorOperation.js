@@ -1,65 +1,60 @@
 import b4a from 'b4a';
 import { CustomEventType, EntryType, OperationType } from '../../../../utils/constants.js';
 import tracCryptoApi from 'trac-crypto-api';
-import { createMessage, NULL_BUFFER } from '../../../../utils/buffer.js';
+import { createMessage, isBufferValid, NULL_BUFFER } from '../../../../utils/buffer.js';
 import addressUtils from '../../utils/address.js';
 import adminEntryUtils from '../../utils/adminEntry.js';
 import nodeEntryUtils from '../../utils/nodeEntry.js';
 import nodeRoleUtils from '../../utils/roles.js';
-import transactionUtils, { Status } from '../../utils/transaction.js';
+import transactionUtils from '../../utils/transaction.js';
 import { toBalance } from '../../utils/balance.js';
+import { ChangeType, putChange } from '../ApplyChanges.js';
 
 export const handleApplyBanValidatorOperation = baseState => class extends baseState {
 
+    /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
     async _handleApplyBanValidatorOperation(op, view, base, node, batch) {
         if (!this._stateValidationSchema.validateAdminControlOperation(op)) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Contract schema validation failed.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Contract schema validation failed.");
+        }
+
         // Extract and validate the network prefix from the node's address
         const requesterAddressBuffer = op.address;
         const requesterAddressString = addressUtils.bufferToAddress(requesterAddressBuffer, this._config.addressPrefix);
         if (requesterAddressString === null) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Requester address is invalid.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Requester address is invalid.");
+        }
 
         // Validate requester public key
         const requesterPublicKey = tracCryptoApi.address.decodeSafe(requesterAddressString);
         if (b4a.equals(requesterPublicKey, NULL_BUFFER)) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Error while decoding requester public key.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Error while decoding requester public key.");
+        }
 
         // ensure that an admin invoked this operation
         const adminEntry = await this._getEntryApply(EntryType.ADMIN, batch);
         if (adminEntry === null) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Invalid admin entry.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid admin entry.");
+        }
 
         const decodedAdminEntry = adminEntryUtils.decode(adminEntry, this._config.addressPrefix);
         if (decodedAdminEntry === null) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Failed to decode admin node entry.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to decode admin node entry.");
+        }
 
         const adminPublicKey = tracCryptoApi.address.decodeSafe(decodedAdminEntry.address);
         if (b4a.equals(adminPublicKey, NULL_BUFFER)) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Failed to decode admin public key.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to decode admin public key.");
+        }
 
         if (!this._isAdminApply(decodedAdminEntry, node)) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Node is not allowed to perform this operation. (ADMIN ONLY)", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Node is not allowed to perform this operation. (ADMIN ONLY)");
+        }
 
         // Admin consistency check
         if (!b4a.equals(adminPublicKey, requesterPublicKey)) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "System admin and node public keys do not match.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("System admin and node public keys do not match.");
+        }
 
         // recreate requester message
         const message = createMessage(
@@ -70,145 +65,126 @@ export const handleApplyBanValidatorOperation = baseState => class extends baseS
             OperationType.BAN_VALIDATOR
         );
         if (message.length === 0) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Invalid requester message.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid requester message.");
+        }
 
         // compare hashes
         const regeneratedHash = await tracCryptoApi.hash.blake3Safe(message);
         if (!b4a.equals(regeneratedHash, op.aco.tx)) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Message hash does not match the tx_hash.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Message hash does not match the tx_hash.");
+        }
 
         const isMessageVerified = tracCryptoApi.signature.verify(op.aco.is, regeneratedHash, adminPublicKey);
         const txHashHexString = regeneratedHash.toString('hex');
         if (!isMessageVerified) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Failed to verify message signature.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Failed to verify message signature.");
         }
 
         // verify tx validity - prevent deferred execution attack
         const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
         if (indexersSequenceState === null) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Indexer sequence state is invalid.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Indexer sequence state is invalid.");
         }
 
         if (!b4a.equals(op.aco.txv, indexersSequenceState)) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Transaction was not executed.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Transaction was not executed.");
+        }
 
         // check if the operation has already been applied
         const opEntry = await this._getEntryApply(txHashHexString, batch);
         if (opEntry !== null) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Operation has already been applied.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Operation has already been applied.");
+        }
 
         // Extract and validate the node address to be banned
         const nodeToBeBannedAddressBuffer = op.aco.ia;
         const nodeToBeBannedAddressString = addressUtils.bufferToAddress(nodeToBeBannedAddressBuffer, this._config.addressPrefix);
         if (nodeToBeBannedAddressString === null) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Failed to verify target node address.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to verify target node address.");
+        }
+
+        const targetPublicKey = tracCryptoApi.address.decodeSafe(nodeToBeBannedAddressString);
+        if (b4a.equals(targetPublicKey, NULL_BUFFER)) {
+            return this._failApply("Failed to decode target node public key.");
+        }
 
         const toBanNodeEntry = await this._getEntryApply(nodeToBeBannedAddressString, batch);
         if (toBanNodeEntry === null) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Failed to verify target node entry.", node.from.key)
-            return Status.FAILURE;
-        }; // Node entry must exist to ban it.
+            return this._failApply("Failed to verify target node entry.");
+        }
 
-        // Atleast writer must be whitelisted to ban it.
         const isWhitelisted = nodeEntryUtils.isWhitelisted(toBanNodeEntry);
         const isWriter = nodeEntryUtils.isWriter(toBanNodeEntry);
         const isIndexer = nodeEntryUtils.isIndexer(toBanNodeEntry);
 
-        // only writer/whitelisted node can be banned.
+        // Only whitelisted accounts and non-indexer writers can be banned.
         if ((!isWhitelisted && !isWriter) || isIndexer) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Only writer/whitelisted node can be banned.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Only writer/whitelisted node can be banned.");
+        }
 
         const updatedToBanNodeEntry = nodeEntryUtils.setRole(toBanNodeEntry, nodeRoleUtils.NodeRole.READER);
         if (updatedToBanNodeEntry === null) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Failed to update target node role.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to update target node role.");
+        }
 
         const decodedToBanNodeEntry = nodeEntryUtils.decode(updatedToBanNodeEntry);
         if (decodedToBanNodeEntry === null) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Failed to decode target node entry.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to decode target node entry.");
+        }
 
         // charge fee from the admin
         const feeAmount = toBalance(transactionUtils.FEE);
         if (feeAmount === null) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Invalid fee amount.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid fee amount.");
+        }
 
         const adminNodeEntryBuffer = await this._getEntryApply(requesterAddressString, batch);
         if (adminNodeEntryBuffer === null) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Invalid admin node entry buffer.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid admin node entry buffer.");
+        }
 
         const adminNodeEntry = nodeEntryUtils.decode(adminNodeEntryBuffer);
         if (adminNodeEntry === null) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Failed to verify admin node entry.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to verify admin node entry.");
+        }
 
         const adminBalance = toBalance(adminNodeEntry.balance);
         if (adminBalance === null) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Invalid admin balance", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid admin balance");
+        }
 
         if (!adminBalance.greaterThanOrEquals(feeAmount)) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Insufficient admin balance.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Insufficient admin balance.");
+        }
 
         // 100% fee charged from admin will be burned
         const newAdminBalance = adminBalance.sub(feeAmount);
         if (newAdminBalance === null) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Failed to apply fee to admin balance.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to apply fee to admin balance.");
+        }
 
         const updatedAdminNodeEntry = newAdminBalance.update(adminNodeEntryBuffer);
-        if (updatedAdminNodeEntry === null) {
-            this._safeLogApply(OperationType.BAN_VALIDATOR, "Failed to update admin node balance.", node.from.key)
-            return Status.FAILURE;
+        if (!isBufferValid(updatedAdminNodeEntry, nodeEntryUtils.NODE_ENTRY_SIZE)) {
+            return this._failApply("Failed to update admin node balance.");
         }
 
-        // Remove the writer role and update the state
+        /** @type {import('../ApplyChanges.js').ApplyChange[]} */
+        const changes = [];
+        let finalNodeEntry = updatedToBanNodeEntry;
         if (isWriter) {
-            const finalNodeEntry = this._withdrawStakedBalanceApply(updatedToBanNodeEntry, node);
-            if (finalNodeEntry === null) {
-                this._safeLogApply(OperationType.BAN_VALIDATOR, "Failed to withdraw staked balance.", node.from.key)
-                return Status.FAILURE;
+            finalNodeEntry = this._withdrawStakedBalanceApply(updatedToBanNodeEntry, node);
+            if (!isBufferValid(finalNodeEntry, nodeEntryUtils.NODE_ENTRY_SIZE)) {
+                return this._failApply("Failed to withdraw staked balance.");
             }
-            await base.removeWriter(decodedToBanNodeEntry.wk);
-            await batch.put(nodeToBeBannedAddressString, finalNodeEntry);
-
-        } else {
-            await batch.put(nodeToBeBannedAddressString, updatedToBanNodeEntry);
+            changes.push({ type: ChangeType.REMOVE_WRITER, key: decodedToBanNodeEntry.wk });
         }
 
-        await batch.put(requesterAddressString, updatedAdminNodeEntry);
-        await batch.put(txHashHexString, node.value);
-        if (this._config.enableTxApplyLogs) {
-            console.info(`Node has been banned: addr:wk:tx - ${nodeToBeBannedAddressString}:${decodedToBanNodeEntry.wk.toString('hex')}:${txHashHexString}`);
-        }
-
-        this._emitEvent(CustomEventType.UNWRITABLE, tracCryptoApi.address.decodeSafe(nodeToBeBannedAddressString))
-
-        return Status.SUCCESS;
+        changes.push(
+            putChange(nodeToBeBannedAddressString, finalNodeEntry),
+            putChange(requesterAddressString, updatedAdminNodeEntry),
+            putChange(txHashHexString, node.value),
+            { type: ChangeType.QUEUE_EVENT, event: { type: CustomEventType.UNWRITABLE, args: [targetPublicKey] } }
+        );
+        return this._successApply(changes, `Node has been banned: addr:wk:tx - ${nodeToBeBannedAddressString}:${decodedToBanNodeEntry.wk.toString('hex')}:${txHashHexString}`);
     }
 };

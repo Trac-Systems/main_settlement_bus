@@ -179,10 +179,14 @@ test('State.apply SET_EPOCH commits when an EPOCH_CREATED listener throws', asyn
     const payload = await buildSetEpochPayload(context, { approverNodes: [] });
     const expected = await expectedEpochWrites(payload);
 
+    let notified = false;
     context.adminBootstrap.state.once(CustomEventType.EPOCH_CREATED, () => {
+        notified = true;
         throw new Error('injected EPOCH_CREATED listener failure');
     });
     await appendAndUpdate(base, payload);
+    context.adminBootstrap.state.handleViewUpdate(base.view.core.length);
+    t.ok(notified, 'the throwing listener received the signed epoch');
 
     const currentEpochEntry = await base.view.get(EntryType.EPOCH_CURRENT);
     const forwardEntry = await base.view.get(expected.forwardKey);
@@ -204,6 +208,7 @@ test('State.apply SET_EPOCH isolates persisted state from EPOCH_CREATED payload 
         epoch.fill(0xff);
     });
     await appendAndUpdate(base, payload);
+    context.adminBootstrap.state.handleViewUpdate(base.view.core.length);
 
     const currentEpochEntry = await base.view.get(EntryType.EPOCH_CURRENT);
     const forwardEntry = await base.view.get(expected.forwardKey);

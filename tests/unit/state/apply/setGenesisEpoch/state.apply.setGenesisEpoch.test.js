@@ -537,6 +537,7 @@ test('State.apply SET_GENESIS_EPOCH fails when the entire epoch record cannot be
 
     t.ok(injected, 'versioned genesis epoch record hash failure was injected');
     await assertSetGenesisEpochFailureState(t, context, payload, { skipSync: true });
+    context.adminBootstrap.state.handleViewUpdate(context.adminBootstrap.base.view.core.length);
     t.is(events.length, 0, 'hash failure does not emit GENESIS_EPOCH_CREATED');
     assertLog(t, logs, 'Failed to hash genesis epoch proof.');
 });
@@ -545,12 +546,18 @@ test('State.apply SET_GENESIS_EPOCH fails when the entire epoch record cannot be
 test('State.apply SET_GENESIS_EPOCH initializes and replicates the complete genesis state', async t => {
     const context = await setupSetGenesisEpochScenario(t, { nodes: 3 });
     const payload = await buildSetGenesisEpochPayload(context);
-    let epochCreated;
-    context.adminBootstrap.state.once(CustomEventType.GENESIS_EPOCH_CREATED, event => { epochCreated = event; });
+    const { state, base, wallet } = context.adminBootstrap;
+    const events = [];
+    state.on(CustomEventType.GENESIS_EPOCH_CREATED, event => events.push(event));
 
-    await appendAndUpdate(context.adminBootstrap.base, payload);
-    await assertGenesisInitialized(t, context.adminBootstrap.base, payload);
-    t.alike(epochCreated, { epoch: 0n, proposerAddress: context.adminBootstrap.wallet.address }, 'genesis emits GENESIS_EPOCH_CREATED');
+    await appendAndUpdate(base, payload);
+    await assertGenesisInitialized(t, base, payload);
+    const length = base.view.core.length;
+    state.handleViewUpdate(length - 1);
+    t.alike(events, [], 'genesis is not published before confirmation');
+    state.handleViewUpdate(length);
+    state.handleViewUpdate(length);
+    t.alike(events, [{ epoch: 0n, proposerAddress: wallet.address }], 'signed genesis emits GENESIS_EPOCH_CREATED once');
 
     await context.sync();
     for (const reader of context.peers.slice(1)) {

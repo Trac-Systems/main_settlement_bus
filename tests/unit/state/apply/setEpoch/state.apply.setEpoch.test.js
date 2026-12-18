@@ -16,16 +16,22 @@ test('State.apply SET_EPOCH: proposer alone satisfies quorum when it is the sole
     const context = await setupSetEpochScenario(t);
     const adminNode = context.adminBootstrap;
 
-    let epochCreatedEvent = null;
-    adminNode.state.once(CustomEventType.EPOCH_CREATED, event => { epochCreatedEvent = event; });
+    const events = [];
+    adminNode.state.on(CustomEventType.EPOCH_CREATED, event => events.push(event));
 
     const payload = await buildSetEpochPayload(context, { epoch: 1n, approverNodes: [] });
     await appendAndUpdate(adminNode.base, payload);
 
+    // The test base is separate from State's own Autobase. Drive its signed length explicitly.
+    const length = adminNode.base.view.core.length;
+    adminNode.state.handleViewUpdate(length - 1);
+    t.alike(events, [], 'an unsigned epoch is not published');
+    adminNode.state.handleViewUpdate(length);
+    adminNode.state.handleViewUpdate(length);
     t.alike(
-        epochCreatedEvent,
-        { epoch: uint64ToBuffer(1n), proposerAddress: adminNode.wallet.address },
-        'EPOCH_CREATED identifies the committed epoch and proposer'
+        events,
+        [{ epoch: uint64ToBuffer(1n), proposerAddress: adminNode.wallet.address }],
+        'EPOCH_CREATED identifies the signed epoch and proposer once'
     );
     t.is(await getCurrentEpoch(adminNode.base), 1n, 'current epoch advanced to 1');
 
@@ -97,6 +103,7 @@ test('State.apply SET_EPOCH: ignores stale proposals without signature, approval
 
     const firstPayload = await buildSetEpochPayload(context, { epoch: 1n, approverNodes: [] });
     await appendAndUpdate(adminNode.base, firstPayload);
+    adminNode.state.handleViewUpdate(adminNode.base.view.core.length);
 
     let epochCreatedEmitted = false;
     const onEpochCreated = () => { epochCreatedEmitted = true; };
@@ -113,6 +120,7 @@ test('State.apply SET_EPOCH: ignores stale proposals without signature, approval
         appendAndUpdate(adminNode.base, stalePayload)
     );
     await result;
+    adminNode.state.handleViewUpdate(adminNode.base.view.core.length);
     adminNode.state.off(CustomEventType.EPOCH_CREATED, onEpochCreated);
 
     t.ok(

@@ -76,6 +76,15 @@ export async function assertAddAdminRequesterFailureState(t, context) {
 
 export async function assertAddAdminRequesterFailureStateLocal(t, context) {
     const adminNode = context.adminBootstrap;
+    for (const key of [
+        EntryType.LICENSE_COUNT,
+        EntryType.LICENSE_INDEX + 1,
+        adminNode.wallet.address,
+        EntryType.WRITERS_INDEX + 0,
+        EntryType.WRITERS_LENGTH
+    ]) {
+        t.is(await adminNode.base.view.get(key), null, `no partial admin write for ${key}`);
+    }
 
     const adminEntryRecord = await adminNode.base.view.get(EntryType.ADMIN);
     t.is(adminEntryRecord, null, 'admin entry remains absent');

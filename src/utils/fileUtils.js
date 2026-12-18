@@ -206,11 +206,16 @@ export async function createMigrationEntryFile(addressBalancePair, migrationNumb
 
 export async function createWhitelistEntryFile(addresses, migrationNumber, migrationDir = WHITELIST_MIGRATION_DIR) {
     const filename = path.join(migrationDir, `migrated${migrationNumber}.csv`);
-    const content = addresses
-        .join('\n');
+    const content = addresses.map(address => `${address}\n`).join('');
 
     await fs.promises.mkdir(migrationDir, { recursive: true });
-    await fs.promises.writeFile(filename, content);
+    // Bare may ignore exclusive creation. Use append mode so an existing journal survives.
+    await fs.promises.appendFile(filename, content, { flag: 'ax' });
+}
+
+export async function appendWhitelistAddress(address, migrationNumber, migrationDir = WHITELIST_MIGRATION_DIR) {
+    const filename = path.join(migrationDir, `migrated${migrationNumber}.csv`);
+    await fs.promises.appendFile(filename, `${address}\n`);
 }
 
 export default {
@@ -224,4 +229,5 @@ export default {
     getNextMigrationNumber,
     createMigrationEntryFile,
     createWhitelistEntryFile,
+    appendWhitelistAddress,
 }

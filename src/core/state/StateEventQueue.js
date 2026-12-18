@@ -10,12 +10,9 @@
  * This makes sure that an event created during apply is not emitted before
  * its state changes are confirmed by the indexers.
  *
- * Currently, only configuration-change events are supported, which is safe
- * with the expected event volume.
+ * The queue handles epoch creation, configuration changes, writer removals, indexer role changes and validator bans.
  *
- * TODO: Investigate whether other types of events can be safely supported.
- * Verify that bursts or frequent events (for example, many nodes removing a
- * writer at the same time) cannot cause excessive memory usage while queued.
+ * TODO: Monitor queue size during bursts of writer removals while signatures lag.
  */
 
 export class StateEventQueue {
