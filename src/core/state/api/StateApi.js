@@ -21,6 +21,7 @@ import transactionUtils from '../utils/transaction.js';
 import { safeDecodeApplyOperation } from '../../../codecs/apply/applyOperationCodec.js';
 import remote from 'hypercore/lib/fully-remote-proof.js';
 import { decodeVersionedConsensusConfig } from '../../../utils/consensusConfig.js';
+import { readSignedEvents } from '../readSignedEvents.js';
 import { readEpochAppenderSelectionContext, readEpochAppendOutcome } from '../../consensus/epochAppenderSelection/epochAppenderSelectionLedgerReader.js';
 import _ from 'lodash';
 
@@ -468,12 +469,15 @@ export const stateApi = baseState => class extends baseState {
      * Later events stay queued for the next update.
      *
      * @param {number} [signedLength] Signed application view length. Defaults to `getSignedLength()`.
-     * @returns {void}
+     * @param {Hyperbee} [view] The application view corresponding to the signed length.
+     * @returns {Promise<void>}
      */
-    handleViewUpdate(signedLength = this.getSignedLength()) {
-        this._stateEventQueue.flush(signedLength, (event, ...args) => {
-            this._emitEvent(event, ...args);
-        });
+    async handleViewUpdate(signedLength = this.getSignedLength(), view = this._base.view) {
+        await this._stateEventQueue.flush(
+            signedLength,
+            (event, ...args) => this._emitEvent(event, ...args),
+            update => readSignedEvents(view, this._config.addressPrefix, update)
+        );
     }
 
     /**

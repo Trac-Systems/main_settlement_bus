@@ -145,7 +145,7 @@ export const handleApplySetConsensusConfig = baseState => class extends baseStat
             putChange(EntryType.CONSENSUS_CONFIG_CURRENT, nextConsensusConfigIndexBuffer),
             putChange(nextConsensusConfigKey, encodedConsensusConfig),
             putChange(txHashHexString, node.value),
-            { type: ChangeType.QUEUE_EVENT, event: { type: CustomEventType.CONSENSUS_CONFIG_CHANGED, args: [] } }
+            { type: ChangeType.QUEUE_EVENT, event: { txHash: txHashHexString, type: CustomEventType.CONSENSUS_CONFIG_CHANGED, args: [] } }
         ];
         return this._successApply(changes, `Consensus config updated addr:wk:tx - ${requesterAddressString}:${decodedAdminEntry.wk.toString('hex')}:${txHashHexString}`);
     }

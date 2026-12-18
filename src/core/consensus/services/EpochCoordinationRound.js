@@ -791,9 +791,9 @@ export class EpochCoordinationRound {
     }
 
     /**
-     * Sends an FSM event for the signed append result or selection expiry. EPOCH_CREATED can arrive
-     * before the epoch is signed, so the event starts a check. A result is used only if it still
-     * belongs to this round's current request.
+     * Sends an FSM event for the signed append result or selection expiry.
+     * An epoch notification can cover several epochs after catch-up. Only use
+     * an outcome that still belongs to the current request.
      *
      * @returns {Promise<void>}
      */
@@ -827,7 +827,7 @@ export class EpochCoordinationRound {
                 await this.#epochStateMachine.send(event);
                 return;
             }
-            // The event itself may come from speculative apply. Read signed state.
+            // A timer or a notification can trigger this check.
             if (!waitingForAppendOutcome && this.#epochStateMachine.state !== EPOCH_STATES.APPEND_SET_EPOCH) {
                 const epoch = await this.#state.getCurrentEpoch();
                 if (!this.#isRoundActive() || this.#selectionRequest !== selectionRequest) return;

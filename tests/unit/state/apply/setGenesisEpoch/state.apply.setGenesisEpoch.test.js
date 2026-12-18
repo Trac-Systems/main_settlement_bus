@@ -537,7 +537,7 @@ test('State.apply SET_GENESIS_EPOCH fails when the entire epoch record cannot be
 
     t.ok(injected, 'versioned genesis epoch record hash failure was injected');
     await assertSetGenesisEpochFailureState(t, context, payload, { skipSync: true });
-    context.adminBootstrap.state.handleViewUpdate(context.adminBootstrap.base.view.core.length);
+    await context.adminBootstrap.state.handleViewUpdate(context.adminBootstrap.base.view.core.length, context.adminBootstrap.base.view);
     t.is(events.length, 0, 'hash failure does not emit GENESIS_EPOCH_CREATED');
     assertLog(t, logs, 'Failed to hash genesis epoch proof.');
 });
@@ -553,10 +553,10 @@ test('State.apply SET_GENESIS_EPOCH initializes and replicates the complete gene
     await appendAndUpdate(base, payload);
     await assertGenesisInitialized(t, base, payload);
     const length = base.view.core.length;
-    state.handleViewUpdate(length - 1);
+    await state.handleViewUpdate(length - 1, base.view);
     t.alike(events, [], 'genesis is not published before confirmation');
-    state.handleViewUpdate(length);
-    state.handleViewUpdate(length);
+    await state.handleViewUpdate(length, base.view);
+    await state.handleViewUpdate(length, base.view);
     t.alike(events, [{ epoch: 0n, proposerAddress: wallet.address }], 'signed genesis emits GENESIS_EPOCH_CREATED once');
 
     await context.sync();

@@ -24,10 +24,10 @@ test('State.apply SET_EPOCH: proposer alone satisfies quorum when it is the sole
 
     // The test base is separate from State's own Autobase. Drive its signed length explicitly.
     const length = adminNode.base.view.core.length;
-    adminNode.state.handleViewUpdate(length - 1);
+    await adminNode.state.handleViewUpdate(length - 1, adminNode.base.view);
     t.alike(events, [], 'an unsigned epoch is not published');
-    adminNode.state.handleViewUpdate(length);
-    adminNode.state.handleViewUpdate(length);
+    await adminNode.state.handleViewUpdate(length, adminNode.base.view);
+    await adminNode.state.handleViewUpdate(length, adminNode.base.view);
     t.alike(
         events,
         [{ epoch: uint64ToBuffer(1n), proposerAddress: adminNode.wallet.address }],
@@ -49,6 +49,31 @@ test('State.apply SET_EPOCH: proposer alone satisfies quorum when it is the sole
     t.ok(decodedStoredProof, 'stored epoch proof decodes');
     t.ok(b4a.equals(decodedStoredProof.pd, submittedProof.pd), 'stored proof data matches the submitted proposal');
     t.is(decodedStoredProof.app.length, submittedProof.app.length, 'stored approvals count matches the submitted proposal');
+});
+
+test('State.apply SET_EPOCH publishes the latest signed epoch when catching up several batches', async t => {
+    const context = await setupSetEpochScenario(t);
+    const { state, base, wallet } = context.adminBootstrap;
+    const events = [];
+    await state.handleViewUpdate(base.view.core.length, base.view);
+    state.on(CustomEventType.EPOCH_CREATED, (...args) => events.push(args));
+    for (const epoch of [1n, 2n]) {
+        await appendAndUpdate(base, await buildSetEpochPayload(context, { epoch }));
+    }
+    const length = base.view.core.length;
+    await Promise.all([state.handleViewUpdate(length, base.view), state.handleViewUpdate(length, base.view)]);
+    const second = [{ epoch: uint64ToBuffer(2n), proposerAddress: wallet.address }];
+    t.alike(events, [second]);
+
+    // On a jump Autobase installs a signed view without replaying the skipped operations.
+    await appendAndUpdate(base, await buildSetEpochPayload(context, { epoch: 3n }));
+    const target = base.view.core.length;
+    state._stateEventQueue.fastForward(target);
+    await state.handleViewUpdate(target, base.view);
+    t.alike(events, [
+        second,
+        [{ epoch: uint64ToBuffer(3n), proposerAddress: wallet.address }],
+    ]);
 });
 
 test('State.apply SET_EPOCH: rejects a previous_epoch_record_hash mismatch', async t => {
@@ -103,7 +128,7 @@ test('State.apply SET_EPOCH: ignores stale proposals without signature, approval
 
     const firstPayload = await buildSetEpochPayload(context, { epoch: 1n, approverNodes: [] });
     await appendAndUpdate(adminNode.base, firstPayload);
-    adminNode.state.handleViewUpdate(adminNode.base.view.core.length);
+    await adminNode.state.handleViewUpdate(adminNode.base.view.core.length, adminNode.base.view);
 
     let epochCreatedEmitted = false;
     const onEpochCreated = () => { epochCreatedEmitted = true; };
@@ -120,7 +145,7 @@ test('State.apply SET_EPOCH: ignores stale proposals without signature, approval
         appendAndUpdate(adminNode.base, stalePayload)
     );
     await result;
-    adminNode.state.handleViewUpdate(adminNode.base.view.core.length);
+    await adminNode.state.handleViewUpdate(adminNode.base.view.core.length, adminNode.base.view);
     adminNode.state.off(CustomEventType.EPOCH_CREATED, onEpochCreated);
 
     t.ok(

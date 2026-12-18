@@ -1,5 +1,6 @@
 import test from 'brittle';
 import sinon from 'sinon';
+import { CustomEventType } from '../../../../src/utils/constants.js';
 import { createConsensusNetwork, waitFor } from '../helpers/consensusNetwork.js';
 import { assertSignedEpoch } from '../helpers/epochAssertions.js';
 
@@ -25,9 +26,9 @@ test('two of three indexers keep committing epochs while the third is offline an
     await assertSignedEpoch(t, network, { epoch: 3n });
 });
 
-test('a disconnected elected appender is replaced and its late write cannot replace the committed epoch', async t => {
+async function disconnectElectedAppender(t, nodeCount) {
     const network = await createConsensusNetwork(t, {
-        indexerCount: 3,
+        indexerCount: 3, nodeCount,
         timings: {
             epochSignatureTimeout: 10_000, epochBackoffDelay: 100,
             indexerPendingRequestTimeout: 5_000, epochRemoteProposalTimeout: 100,
@@ -54,23 +55,72 @@ test('a disconnected elected appender is replaced and its late write cannot repl
     const oldRound = network.startRound(first);
     await waitFor('the first appender to reach the authorized append', () => appendEntered);
     for (const node of online) await network.disconnect(first, node);
-    await oldRound.round.cancel();
-    const successors = contenders.slice(1).map(node => network.startRound(node));
-    await network.waitForReplication('successor commits without the old appender', async () =>
-        (await Promise.all(online.map(node => node.state.getCurrentEpoch()))).every(epoch => epoch === 1n), online
-    );
-    await waitFor('successor rounds finish', () => successors.every(round => round.completed));
-    t.is(writes[1].callCount + writes[2].callCount, 1, 'the remaining majority elects one successor');
-    const committed = await contenders[1].state.getEpoch(1n);
+
+    async function commitReplacement() {
+        await oldRound.round.cancel();
+        const successors = contenders.slice(1).map(node => network.startRound(node));
+        await network.waitForReplication('successor commits without the old appender', async () =>
+            (await Promise.all(online.map(node => node.state.getCurrentEpoch()))).every(epoch => epoch === 1n), online
+        );
+        await waitFor('successor rounds finish', () => successors.every(round => round.completed));
+        t.is(writes[1].callCount + writes[2].callCount, 1, 'the remaining majority elects one successor');
+        return contenders[writes[1].called ? 1 : 2];
+    }
+
+    return { network, first, online, writes, gate, finished: () => appendFinished, commitReplacement };
+}
+
+test('a disconnected elected appender is replaced and its late write cannot replace the committed epoch', async t => {
+    const { network, first, online, writes, gate, finished, commitReplacement } = await disconnectElectedAppender(t, 5);
+    const successor = await commitReplacement();
+    const committed = await successor.state.getEpoch(1n);
 
     for (const node of online) await network.reconnect(first, node);
     await waitFor('returning appender observes the new signed epoch', async () => (await first.state.getCurrentEpoch()) === 1n);
     gate.resolve();
-    await waitFor('the returning appender to finish its late append', () => appendFinished);
+    await waitFor('the returning appender to finish its late append', finished);
     await assertSignedEpoch(t, network);
     t.alike(await first.state.getEpoch(1n), committed, 'the previously authorized late append cannot replace the epoch');
     t.is(writes.reduce((sum, spy) => sum + spy.callCount, 0), 2, 'only the old in-flight append and its replacement were submitted');
 });
+
+for (const fastForward of [false, true]) {
+    test(`replacing an unsigned epoch during ${fastForward ? 'fast-forward' : 'replay'} publishes the signed proposer once`, async t => {
+        const { network, first, online, gate, finished, commitReplacement } = await disconnectElectedAppender(t, 3);
+        const { state } = first;
+        const { base } = state;
+        const events = [];
+        state.on(CustomEventType.EPOCH_CREATED, ({ epoch, proposerAddress }) => {
+            events.push([epoch.readBigUInt64BE(), proposerAddress]);
+        });
+        gate.resolve();
+        await waitFor('local unsigned epoch', async () => finished() && await state.getCurrentEpochUnsigned() === 1n);
+        t.is(await state.getCurrentEpoch(), 0n);
+        t.alike(events, []);
+        const successor = await commitReplacement();
+        const forwarded = sinon.spy();
+        base.on('fast-forward', forwarded);
+        if (fastForward) {
+            const target = successor.state.base.signedLength + base.fastForwardMinimum;
+            for (let i = 0; i < base.fastForwardMinimum; i++) await successor.state.append(null);
+            await network.waitForReplication('signed fast-forward target', () => successor.state.base.signedLength >= target, online);
+            base.pause();
+        } else {
+            base.fastForwardEnabled = false;
+        }
+        try {
+            for (const node of online) await network.reconnect(first, node);
+            if (fastForward) await waitFor('fast-forward checkpoint', () => base.fastForwardTo);
+        } finally {
+            if (fastForward) base.resume();
+        }
+        await assertSignedEpoch(t, network);
+        t.is(forwarded.called, fastForward);
+        await waitFor('signed epoch notification', () => events.length > 0);
+        await state.handleViewUpdate();
+        t.alike(events, [[1n, successor.wallet.address]], 'only the signed epoch is published, once');
+    });
+}
 
 test('two-member fallback submits locally after silence and finalizes when Autobase regains its quorum', async t => {
     const network = await createConsensusNetwork(t, {

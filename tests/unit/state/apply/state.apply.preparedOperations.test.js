@@ -119,7 +119,8 @@ test('Genesis and consensus config changes stay unpublished if the batch fails t
     t.is(second.status, Status.SUCCESS);
     t.ok(validChanges(second.changes));
     t.alike(second.changes.at(-1), {
-        type: ChangeType.QUEUE_EVENT, event: { type: CustomEventType.CONSENSUS_CONFIG_CHANGED, args: [] }
+        type: ChangeType.QUEUE_EVENT,
+        event: { txHash: safeDecodeApplyOperation(config).cco.tx.toString('hex'), type: CustomEventType.CONSENSUS_CONFIG_CHANGED, args: [] }
     });
     t.alike(events, [], 'preparation is silent');
 
@@ -135,7 +136,7 @@ test('Genesis and consensus config changes stay unpublished if the batch fails t
     await t.exception(() => state.applyHandler(nodes, view, { system: base.system }), /test flush failure/);
     t.ok(batch.close.calledOnce);
     t.ok(writes.has(EntryType.CONSENSUS_CONFIG_RECORD + 1), 'the second operation saw genesis');
-    state.handleViewUpdate(Number.MAX_SAFE_INTEGER);
+    await state.handleViewUpdate(Number.MAX_SAFE_INTEGER, base.view);
     t.alike(events, [], 'failed flush leaves no pending events');
 });
 
@@ -154,8 +155,10 @@ test('Autobase publishes genesis, epoch and config events in signed view order',
     for (const type of [CustomEventType.GENESIS_EPOCH_CREATED, CustomEventType.EPOCH_CREATED, CustomEventType.CONSENSUS_CONFIG_CHANGED]) {
         state.on(type, () => events.push([type, state.getSignedLength()]));
     }
+    const genesisPublished = new Promise(resolve => state.once(CustomEventType.GENESIS_EPOCH_CREATED, resolve));
     await state.append(await buildSetGenesisEpochPayload(context, { difficulty: VDF_DIFFICULTY }));
     await state.refresh();
+    await genesisPublished;
     const genesisLength = base.view.core.length;
     t.alike(events, [[CustomEventType.GENESIS_EPOCH_CREATED, genesisLength]]);
 
@@ -169,8 +172,10 @@ test('Autobase publishes genesis, epoch and config events in signed view order',
     t.is(result.changes.at(-1).event.type, CustomEventType.EPOCH_CREATED);
     t.is(events.length, 1, 'preparation did not publish the epoch');
 
+    const configPublished = new Promise(resolve => state.once(CustomEventType.CONSENSUS_CONFIG_CHANGED, resolve));
     await state.append([epoch, await buildSetConsensusConfigPayload(context)]);
     await state.refresh();
+    await configPublished;
     const length = base.view.core.length;
     t.is(length, genesisLength + 6);
     t.alike(events, [
