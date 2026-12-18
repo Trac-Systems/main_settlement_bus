@@ -48,6 +48,7 @@
     "bare-fs": "4.5.0",
     "bare-http1": "4.1.5",
     "bare-readline": "1.0.7",
+    "bare-sidecar": "^0.5.18",
     "bare-tty": "5.0.2",
     "bare-utils": "1.5.1",
     "bech32": "2.0.0",
