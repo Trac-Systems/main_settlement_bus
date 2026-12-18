@@ -183,7 +183,7 @@ export const handleApplyBanValidatorOperation = baseState => class extends baseS
             putChange(nodeToBeBannedAddressString, finalNodeEntry),
             putChange(requesterAddressString, updatedAdminNodeEntry),
             putChange(txHashHexString, node.value),
-            { type: ChangeType.QUEUE_EVENT, event: { type: CustomEventType.UNWRITABLE, args: [targetPublicKey] } }
+            { type: ChangeType.QUEUE_EVENT, event: { txHash: txHashHexString, type: CustomEventType.UNWRITABLE, args: [targetPublicKey] } }
         );
         return this._successApply(changes, `Node has been banned: addr:wk:tx - ${nodeToBeBannedAddressString}:${decodedToBanNodeEntry.wk.toString('hex')}:${txHashHexString}`);
     }

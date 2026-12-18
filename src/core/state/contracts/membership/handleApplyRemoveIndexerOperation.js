@@ -186,7 +186,7 @@ export const handleApplyRemoveIndexerOperation = baseState => class extends base
             putChange(toRemoveAddressString, updatedNodeEntry),
             putChange(requesterAddressString, updatedAdminNodeEntry),
             putChange(txHashHexString, node.value),
-            { type: ChangeType.QUEUE_EVENT, event: { type: CustomEventType.IS_NON_INDEXER, args: [toRemoveAddressPublicKey] } }
+            { type: ChangeType.QUEUE_EVENT, event: { txHash: txHashHexString, type: CustomEventType.IS_NON_INDEXER, args: [toRemoveAddressPublicKey] } }
         ];
         return this._successApply(changes, `Indexer has been removed addr:wk:tx - ${toRemoveAddressString}:${decodedNodeEntry.wk.toString('hex')}:${txHashHexString}`);
     }

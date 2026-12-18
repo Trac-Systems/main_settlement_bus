@@ -24,10 +24,10 @@ test('State.apply SET_EPOCH: proposer alone satisfies quorum when it is the sole
 
     // The test base is separate from State's own Autobase. Drive its signed length explicitly.
     const length = adminNode.base.view.core.length;
-    adminNode.state.handleViewUpdate(length - 1);
+    await adminNode.state.handleViewUpdate(length - 1, adminNode.base.view);
     t.alike(events, [], 'an unsigned epoch is not published');
-    adminNode.state.handleViewUpdate(length);
-    adminNode.state.handleViewUpdate(length);
+    await adminNode.state.handleViewUpdate(length, adminNode.base.view);
+    await adminNode.state.handleViewUpdate(length, adminNode.base.view);
     t.alike(
         events,
         [{ epoch: uint64ToBuffer(1n), proposerAddress: adminNode.wallet.address }],
@@ -103,7 +103,7 @@ test('State.apply SET_EPOCH: ignores stale proposals without signature, approval
 
     const firstPayload = await buildSetEpochPayload(context, { epoch: 1n, approverNodes: [] });
     await appendAndUpdate(adminNode.base, firstPayload);
-    adminNode.state.handleViewUpdate(adminNode.base.view.core.length);
+    await adminNode.state.handleViewUpdate(adminNode.base.view.core.length, adminNode.base.view);
 
     let epochCreatedEmitted = false;
     const onEpochCreated = () => { epochCreatedEmitted = true; };
@@ -120,7 +120,7 @@ test('State.apply SET_EPOCH: ignores stale proposals without signature, approval
         appendAndUpdate(adminNode.base, stalePayload)
     );
     await result;
-    adminNode.state.handleViewUpdate(adminNode.base.view.core.length);
+    await adminNode.state.handleViewUpdate(adminNode.base.view.core.length, adminNode.base.view);
     adminNode.state.off(CustomEventType.EPOCH_CREATED, onEpochCreated);
 
     t.ok(

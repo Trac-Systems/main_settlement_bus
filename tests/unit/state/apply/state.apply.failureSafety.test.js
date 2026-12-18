@@ -296,10 +296,10 @@ test('ADD_WRITER and REMOVE_WRITER in one batch see consecutive roles and defer 
     t.ok((await base.system.get(writerKey)).isRemoved);
     t.absent(nodeEntryUtils.decode((await base.view.get(writer.wallet.address)).value).isWriter);
     // This harness binds the apply handler to a separate base, so drive signed updates explicitly.
-    state.handleViewUpdate(length - 1);
+    await state.handleViewUpdate(length - 1, base.view);
     t.alike(events, [], 'the writer is not notified while the view is unsigned');
-    state.handleViewUpdate(length);
-    state.handleViewUpdate(length);
+    await state.handleViewUpdate(length, base.view);
+    await state.handleViewUpdate(length, base.view);
     t.alike(events, [tracCryptoApi.address.decodeSafe(writer.wallet.address)], 'one event after confirmation');
 
     await context.sync();

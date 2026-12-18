@@ -7,23 +7,32 @@ import compactEncoding from 'compact-encoding';
 import { wire } from 'hypercore/lib/messages.js';
 import remote from 'hypercore/lib/fully-remote-proof.js';
 import { StateEventQueue } from '../../../../src/core/state/StateEventQueue.js';
+import { CustomEventType } from '../../../../src/utils/constants.js';
 import { createStateApi } from './stateApiTestHelpers.js';
 
-test('StateApi emits pending events once their required view length is signed', t => {
-    const { state, view } = createStateApi();
+test('StateApi checks each confirmed transaction against the signed checkout once', async t => {
+    const { state, view, unsigned } = createStateApi();
     const events = [];
     state._stateEventQueue = new StateEventQueue();
     state._emitEvent = (...args) => events.push(args);
-    state._stateEventQueue.enqueue([{ type: 'config', args: [1, 2] }], 8);
-    state._stateEventQueue.enqueue([{ type: 'later' }], 9);
-    state.handleViewUpdate();
+    const type = CustomEventType.CONSENSUS_CONFIG_CHANGED;
+    const first = { type, txHash: 'first', args: [] };
+    const signed = new Map([['first', { seq: 7 }], ['second', { seq: 8 }]]);
+    view.checkout = sinon.spy(() => ({ get: sinon.spy(key => signed.get(key)), close: sinon.stub().resolves() }));
+    unsigned.set('reverted', b4a.from('reverted config'));
+    state._stateEventQueue.enqueue([first, first, { type, txHash: 'reverted', args: [] }], 8, 7);
+    state._stateEventQueue.enqueue([first, { type, txHash: 'second', args: [] }], 9, 8);
+    await state.handleViewUpdate();
     t.alike(events, []);
-    state.handleViewUpdate(8);
-    t.alike(events, [['config', 1, 2]]);
+    t.absent(view.checkout.called);
+    await state.handleViewUpdate(8);
+    t.alike(events, [[type]]);
     view.core.signedLength = 9;
-    state.handleViewUpdate();
-    state.handleViewUpdate();
-    t.alike(events, [['config', 1, 2], ['later']]);
+    await Promise.all([state.handleViewUpdate(), state.handleViewUpdate()]);
+    t.alike(events, [[type], [type]]);
+    t.alike(view.checkout.args, [[8], [9]]);
+    t.alike(view.checkout.firstCall.returnValue.get.args.map(([key]) => key), ['first', 'reverted']);
+    t.ok(view.checkout.returnValues.every(checkout => checkout.close.calledOnce));
 });
 
 test('StateApi authorizes an epoch inside the write queue at the next available position', async t => {

@@ -100,7 +100,7 @@ export const handleApplyRemoveWriterOperation = baseState => class extends baseS
             putChange(requesterAddressString, finalRequesterNodeEntry),
             putChange(validatorAddressString, updatedValidatorEntry),
             putChange(txHashHexString, node.value),
-            { type: ChangeType.QUEUE_EVENT, event: { type: CustomEventType.UNWRITABLE, args: [requesterPublicKey] } }
+            { type: ChangeType.QUEUE_EVENT, event: { txHash: txHashHexString, type: CustomEventType.UNWRITABLE, args: [requesterPublicKey] } }
         ];
         return this._successApply(changes, `Writer removed: addr:wk:tx - ${requesterAddressString}:${writerKeyHex}:${txHashHexString}`);
     }
