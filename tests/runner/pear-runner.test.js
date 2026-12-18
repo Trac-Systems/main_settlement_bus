@@ -5,6 +5,7 @@ import test from 'node:test';
 
 import {
     detectPearMajor,
+    loadBareRuntime,
     parsePearMajor,
     run,
     runWithPearV2,
@@ -154,4 +155,41 @@ test('Pear v3 runner terminates the worker with the host signal exit code', asyn
 
     assert.equal(await exitCodePromise, 130);
     assert.equal(destroyed, true);
+});
+
+test('default Pear v3 loader starts MSB on the bare-runtime binary, not the sidecar', async () => {
+    const child = new EventEmitter();
+    child.exitCode = null;
+    child.signalCode = null;
+    let killed = null;
+    child.kill = signal => { killed = signal; };
+    let invocation;
+    const { default: runtime } = await loadBareRuntime({
+        resolveBare: () => process.execPath,
+        spawnProcess: (command, args, options) => {
+            invocation = { command, args, options };
+            return child;
+        }
+    });
+
+    const worker = runtime.run('/srv/msb/msb.mjs', ['--network', 'testnet']);
+
+    assert.equal(worker, child);
+    assert.equal(invocation.command, process.execPath);
+    assert.deepEqual(invocation.args, ['/srv/msb/msb.mjs', '--network', 'testnet']);
+    assert.deepEqual(invocation.options.stdio, ['pipe', 'pipe', 'pipe']);
+    worker.destroy();
+    assert.equal(killed, 'SIGTERM');
+    child.exitCode = 0;
+    killed = null;
+    worker.destroy();
+    assert.equal(killed, null);
+});
+
+test('the bare-runtime dependency provides Bare 1.40 or newer', async () => {
+    const { createRequire } = await import('node:module');
+    const require = createRequire(import.meta.url);
+    const version = require('bare-runtime/package').version;
+    const [major, minor] = version.split('.').map(Number);
+    assert.ok(major > 1 || (major === 1 && minor >= 40), `bare-runtime ${version} is older than 1.40`);
 });
