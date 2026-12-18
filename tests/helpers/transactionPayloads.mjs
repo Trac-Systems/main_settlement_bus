@@ -34,7 +34,7 @@ export const waitForConnection = async node => {
  * @returns {Promise<{ payload: string, txHashHex: string }>}
  */
 export async function buildRpcSelfTransferPayload(context, state, amountTnk = 1n) {
-    const txvBuffer = await state.getIndexerSequenceState();
+    const txvBuffer = await state.getCurrentTxv();
     const txvHex = b4a.toString(txvBuffer, "hex");
 
     const txData = await tracCryptoApi.transaction.preBuild(

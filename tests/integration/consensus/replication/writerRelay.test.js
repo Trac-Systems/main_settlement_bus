@@ -5,13 +5,32 @@ import { $TNK } from '../../../../src/core/state/utils/balance.js';
 import { applyStateMessageFactory } from '../../../../src/messages/state/applyStateMessageFactory.js';
 
 async function buildTransfer(sender, recipient, validator) {
-    const validity = await validator.state.getIndexerSequenceState();
+    const validity = await validator.state.getCurrentTxv();
     const { address, tro } = await applyStateMessageFactory(sender.wallet, sender.config)
         .buildPartialTransferOperationMessage(sender.wallet.address, recipient.wallet.address, $TNK(1n), validity, 'buffer');
     const complete = await applyStateMessageFactory(validator.wallet, validator.config)
         .buildCompleteTransferOperationMessage(address, tro.tx, tro.txv, tro.in, tro.to, tro.am, tro.is);
     return { hash: tro.tx.toString('hex'), payload: encodeApplyOperation(complete) };
 }
+
+test('a writer can publish a transfer signed before an indexer promotion in the same epoch', async t => {
+    const network = await createConsensusNetwork(t, { indexerCount: 2, nodeCount: 4, prepareConnections: false });
+    const [admin, sender, candidate, writer] = network.nodes;
+    const sequence = await writer.state.getIndexerSequenceState();
+    const txv = await writer.state.getCurrentTxv();
+    const transfer = await buildTransfer(sender, candidate, writer);
+
+    await network.addIndexer(candidate);
+    t.absent(sequence.equals(await writer.state.getIndexerSequenceState()), 'the indexer sequence changed');
+    t.alike(await writer.state.getCurrentTxv(), txv, 'membership alone does not expire the transfer');
+    await writer.state.append(transfer.payload);
+    await network.waitForReplication('transfer signed after promotion', async () => {
+        const entries = await Promise.all(network.nodes.map(peer => peer.state.getSigned(transfer.hash)));
+        return entries.every(entry => entry?.equals(transfer.payload));
+    });
+    const role = await admin.state.getNodeEntry(writer.wallet.address);
+    t.ok(role.isWriter && !role.isIndexer, 'the publishing writer retains its role');
+});
 
 test('two indexers keep confirming successive writer transfers through the same relay', async t => {
     const network = await createConsensusNetwork(t, { indexerCount: 3, nodeCount: 4, prepareConnections: false });

@@ -101,18 +101,6 @@ export const handleApplySetGenesisEpoch = baseState => class extends baseState {
             return Status.FAILURE;
         }
 
-        // verify tx validity - prevent deferred execution attack
-        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
-        if (indexersSequenceState === null) {
-            this._safeLogApply(OperationType.SET_GENESIS_EPOCH, "Indexer sequence state is invalid.", node.from.key)
-            return Status.FAILURE;
-        }
-
-        if (!b4a.equals(op.cco.txv, indexersSequenceState)) {
-            this._safeLogApply(OperationType.SET_GENESIS_EPOCH, "Transaction was not executed.", node.from.key)
-            return Status.FAILURE;
-        }
-
         // anti-replay attack
         const opEntry = await this._getEntryApply(txHashHexString, batch);
         if (opEntry !== null) {
@@ -120,11 +108,17 @@ export const handleApplySetGenesisEpoch = baseState => class extends baseState {
             return Status.IGNORE;
         }
 
-        // check if CurrentEpoch have been initialized if yes - failure
+        // A replayed genesis is a no-op even after the TXV rule has changed.
         const currentEpoch = await this._getEntryApply(EntryType.EPOCH_CURRENT, batch);
         if (currentEpoch !== null) {
             this._safeLogApply(OperationType.SET_GENESIS_EPOCH, "Current epoch is set. Cannot set a new genesis epoch", node.from.key)
             return Status.IGNORE;
+        }
+
+        // verify tx validity - prevent deferred execution attack
+        if (!await this._isTxvValidApply(op.cco.txv, batch, base)) {
+            this._safeLogApply(OperationType.SET_GENESIS_EPOCH, "Transaction was not executed.", node.from.key)
+            return Status.FAILURE;
         }
 
         // check if genesis epoch is initialized. If yes - failure

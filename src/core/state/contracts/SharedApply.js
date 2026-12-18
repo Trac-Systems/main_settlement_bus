@@ -8,6 +8,7 @@ import adminEntryUtils from '../utils/adminEntry.js';
 import nodeEntryUtils, { NODE_ENTRY_SIZE } from '../utils/nodeEntry.js';
 import nodeRoleUtils from '../utils/roles.js';
 import lengthEntryUtils from '../utils/lengthEntry.js';
+import { readTxvs } from '../utils/transactionValidity.js';
 import { BALANCE_FEE, BALANCE_TO_STAKE, BALANCE_ZERO, toBalance, toTerm } from '../utils/balance.js';
 
 export const sharedApply = baseState => class extends baseState {
@@ -43,6 +44,29 @@ export const sharedApply = baseState => class extends baseState {
     async _getDeploymentEntryApply(key, batch) {
         const entry = await batch.get(EntryType.DEPLOYMENT + key);
         return deepCopyBuffer(entry?.value)
+    }
+
+    /**
+     * Use the batch at this operation's position, including earlier epoch changes
+     * in the same batch. A local state read error must not penalize the writer.
+     *
+     * @param {Buffer} txv Signed transaction validity reference.
+     * @param {object} batch Current application view batch.
+     * @param {object} base Autobase apply context.
+     * @returns {Promise<boolean>} Whether this reference is valid at apply time.
+     */
+    async _isTxvValidApply(txv, batch, base) {
+        const references = await readTxvs(
+            batch,
+            this._txvActivationEpoch,
+            () => this._getIndexerSequenceStateApply(base),
+            { allowPrevious: true }
+        );
+        if (references[0] === null) {
+            this._safeLogApply('TXV', 'Indexer sequence state is invalid.');
+            return false;
+        }
+        return references.some(hash => b4a.equals(txv, hash));
     }
 
     async _getIndexerSequenceStateApply(base) {

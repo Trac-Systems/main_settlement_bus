@@ -201,7 +201,13 @@ paths:
     get:
       tags: [Network]
       summary: Get current TXV
-      description: Returns the current transaction validity hash (`txv`) as hex.
+      description: >-
+        Fetch this 32-byte hash as hexadecimal before signing a transaction.
+        Until the network activates epoch-based validity, the hash covers the
+        ordered indexer keys. From activation, broadcasts require the current
+        signed epoch hash. When applying a transaction, nodes also accept the
+        previous epoch hash if that epoch was at or after activation.
+        Pending transactions signed with the old indexer hash expire at activation.
       responses:
         "200":
           description: TXV returned successfully.

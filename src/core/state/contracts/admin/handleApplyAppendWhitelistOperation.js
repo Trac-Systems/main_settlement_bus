@@ -106,13 +106,7 @@ export const handleApplyAppendWhitelistOperation = baseState => class extends ba
         const hashHexString = op.aco.tx.toString('hex');
 
         // verify tx validity - prevent deferred execution attack
-        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
-        if (indexersSequenceState === null) {
-            this._safeLogApply(OperationType.APPEND_WHITELIST, "Indexer sequence state is invalid.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        if (!b4a.equals(op.aco.txv, indexersSequenceState)) {
+        if (!await this._isTxvValidApply(op.aco.txv, batch, base)) {
             this._safeLogApply(OperationType.APPEND_WHITELIST, "Transaction was not executed.", node.from.key)
             return Status.FAILURE;
         };

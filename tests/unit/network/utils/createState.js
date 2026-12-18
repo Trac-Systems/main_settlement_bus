@@ -13,7 +13,7 @@ export function createState(overrides = {}) {
     } = overrides;
 
     return {
-        getIndexerSequenceState: async () => txValidity,
+        getCurrentTxv: async () => txValidity,
         get: async key => txEntries.get(key) ?? null,
         getSigned: async key => signedEntries.get(key) ?? null,
         getNodeEntry: async address => signedEntries.get(address) ?? null,
