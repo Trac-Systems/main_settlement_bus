@@ -6,8 +6,11 @@ import crypto from 'hypercore-crypto';
 import compactEncoding from 'compact-encoding';
 import { wire } from 'hypercore/lib/messages.js';
 import remote from 'hypercore/lib/fully-remote-proof.js';
+import { address } from 'trac-crypto-api';
 import { StateEventQueue } from '../../../../src/core/state/StateEventQueue.js';
-import { CustomEventType } from '../../../../src/utils/constants.js';
+import nodeEntry from '../../../../src/core/state/utils/nodeEntry.js';
+import { NodeRole } from '../../../../src/core/state/utils/roles.js';
+import { CustomEventType, EntryType } from '../../../../src/utils/constants.js';
 import { createStateApi } from './stateApiTestHelpers.js';
 
 test('StateApi checks each confirmed transaction against the signed checkout once', async t => {
@@ -33,6 +36,47 @@ test('StateApi checks each confirmed transaction against the signed checkout onc
     t.alike(view.checkout.args, [[8], [9]]);
     t.alike(view.checkout.firstCall.returnValue.get.args.map(([key]) => key), ['first', 'reverted']);
     t.ok(view.checkout.returnValues.every(checkout => checkout.close.calledOnce));
+});
+
+test('StateApi only publishes role changes matching the signed transaction and final role', async t => {
+    const { state, signed, unsigned } = createStateApi();
+    const key = b4a.alloc(32, 1);
+    const account = address.encode('trac', key);
+    const { IS_INDEXER, IS_NON_INDEXER, UNWRITABLE } = CustomEventType;
+    const events = [];
+    state._stateEventQueue = new StateEventQueue();
+    state._emitEvent = (...args) => events.push(args);
+    signed.set(account, nodeEntry.init(key, NodeRole.WRITER));
+    unsigned.set(account, nodeEntry.init(key, NodeRole.INDEXER));
+    for (const tx of ['promote', 'demote', 'remove']) signed.set(tx, b4a.from(tx));
+    state._stateEventQueue.enqueue([
+        { type: IS_INDEXER, txHash: 'promote', args: [key] },
+        { type: IS_NON_INDEXER, txHash: 'demote', args: [key] },
+        { type: IS_NON_INDEXER, txHash: 'demote', args: [key] },
+        { type: UNWRITABLE, txHash: 'remove', args: [key] },
+    ], 7, 1);
+    await state.handleViewUpdate();
+    t.alike(events, [[IS_NON_INDEXER, key]]);
+    signed.set(account, nodeEntry.init(key, NodeRole.INDEXER));
+    state._stateEventQueue.enqueue([{ type: IS_INDEXER, txHash: 'reverted', args: [key] }], 8, 7);
+    await state.handleViewUpdate(8);
+    t.alike(events, [[IS_NON_INDEXER, key]], 'a matching role alone does not confirm the transaction');
+});
+
+test('StateApi fast-forward picks up a new consensus config once and ignores old checkpoints', async t => {
+    const { state, view } = createStateApi();
+    const queue = new StateEventQueue();
+    state._stateEventQueue = queue;
+    const events = [];
+    state._emitEvent = (...args) => events.push(args);
+    const config = { value: b4a.from([0, 0, 0, 1]), seq: 7 };
+    view.checkout = () => ({ get: key => key === EntryType.CONSENSUS_CONFIG_CURRENT ? config : null, close: async () => {} });
+    queue.clear(7);
+    for (const length of [10, 10, 12]) {
+        queue.fastForward(length);
+        await state.handleViewUpdate(length);
+    }
+    t.alike(events, [[CustomEventType.CONSENSUS_CONFIG_CHANGED]]);
 });
 
 test('StateApi authorizes an epoch inside the write queue at the next available position', async t => {

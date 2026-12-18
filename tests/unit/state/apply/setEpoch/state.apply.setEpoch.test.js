@@ -51,6 +51,31 @@ test('State.apply SET_EPOCH: proposer alone satisfies quorum when it is the sole
     t.is(decodedStoredProof.app.length, submittedProof.app.length, 'stored approvals count matches the submitted proposal');
 });
 
+test('State.apply SET_EPOCH publishes the latest signed epoch when catching up several batches', async t => {
+    const context = await setupSetEpochScenario(t);
+    const { state, base, wallet } = context.adminBootstrap;
+    const events = [];
+    await state.handleViewUpdate(base.view.core.length, base.view);
+    state.on(CustomEventType.EPOCH_CREATED, (...args) => events.push(args));
+    for (const epoch of [1n, 2n]) {
+        await appendAndUpdate(base, await buildSetEpochPayload(context, { epoch }));
+    }
+    const length = base.view.core.length;
+    await Promise.all([state.handleViewUpdate(length, base.view), state.handleViewUpdate(length, base.view)]);
+    const second = [{ epoch: uint64ToBuffer(2n), proposerAddress: wallet.address }];
+    t.alike(events, [second]);
+
+    // On a jump Autobase installs a signed view without replaying the skipped operations.
+    await appendAndUpdate(base, await buildSetEpochPayload(context, { epoch: 3n }));
+    const target = base.view.core.length;
+    state._stateEventQueue.fastForward(target);
+    await state.handleViewUpdate(target, base.view);
+    t.alike(events, [
+        second,
+        [{ epoch: uint64ToBuffer(3n), proposerAddress: wallet.address }],
+    ]);
+});
+
 test('State.apply SET_EPOCH: rejects a previous_epoch_record_hash mismatch', async t => {
     const context = await setupSetEpochScenario(t);
     const adminNode = context.adminBootstrap;
