@@ -46,7 +46,7 @@
     "test:hyperdht-bogon": "node --test tests/hyperdht-bogon-check.test.cjs && node tests/hyperdht-lan-repro.cjs"
   },
   "dependencies": {
-    "@tracsystems/trac-vdf": "^0.0.3",
+    "@tracsystems/trac-vdf": "^0.0.4",
     "autobase": "7.20.1",
     "b4a": "1.6.7",
     "bare-channel": "^5.2.3",

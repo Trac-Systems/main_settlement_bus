@@ -291,6 +291,12 @@ export const sharedApply = baseState => class extends baseState {
             return;
         }
 
+        // The generic writer penalty must not change the consensus membership.
+        if (decodedValidatorNodeEntry.isIndexer) {
+            this._safeLogApply("ValidatorPenalty", "Indexer cannot be penalized", writingKeyBuffer);
+            return;
+        }
+
         const stakedBalance = toBalance(decodedValidatorNodeEntry.stakedBalance);
 
         if (stakedBalance === null) {

@@ -33,16 +33,17 @@ export function encode(address, wk, addressHrp) {
 }
 
 /**
- * Decodes an admin entry buffer into its TRAC address and writing key components.
- *
- * The buffer format is: [TRAC_ADDRESS][WRITING_KEY(32)]
- * Where TRAC_ADDRESS is a bech32m-encoded address without the HRP and separator.
+ * @typedef {object} AdminEntry
+ * @property {string|null} address Bech32m wallet address, or `null` if the address bytes are invalid.
+ * @property {Buffer} wk Admin writing key.
+ */
+
+/**
+ * Decodes the wallet address followed by the 32-byte writing key.
  *
  * @param {Buffer} adminEntry - The encoded admin entry buffer.
  * @param {string} addressHrp - The HRP of the bech32m address.
- * @returns {Object | null} An object with:
- *   - address: String containing the TRAC address.
- *   - wk: Buffer containing the writing key.
+ * @returns {AdminEntry|null} Decoded admin, or `null` if the record cannot be decoded.
  */
 export function decode(adminEntry, addressHrp) {
     try {

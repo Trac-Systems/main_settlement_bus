@@ -100,6 +100,7 @@ export const EventType = Object.freeze({
     WRITER_EVENT: 'writer-event',
     IS_INDEXER: 'is-indexer',
     IS_NON_INDEXER: 'is-non-indexer',
+    FAST_FORWARD: 'fast-forward',
     WRITABLE: 'writable',
     UNWRITABLE: 'unwritable',
     WARNING: 'warning',
@@ -109,6 +110,7 @@ export const EventType = Object.freeze({
 // Role managment constants
 export const CustomEventType = Object.freeze({
     IS_INDEXER: 'msb:is-indexer',
+    LOCAL_INDEXER_UPDATE: 'msb:local-indexer-update',
     UNWRITABLE: 'msb:unwritable',
     IS_NON_INDEXER: 'msb:is-non-indexer',
     EPOCH_PROPOSAL_SUBMITTED: 'msb:epoch_proposal_submitted',

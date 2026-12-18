@@ -79,9 +79,10 @@
 - AppendWhitelist before initialization is disabled is free (fee appears only after the flag is turned off).
 
 ## Validator penalties
-- For a batch with invalid operations or an oversized batch: `penalty = FEE * invalidOperations`.
-- The penalty is taken from staked balance, not distributed, and the validator is downgraded to whitelisted. Remaining stake after the penalty returns to the normal balance, so part of the penalty is effectively burned.
-- Each failed operation in a batch (validation errors, unmet conditions, invalid payload) increases the invalid counter and triggers at least one `FEE` worth of penalty.
+- The admin and nodes with the indexer role when the penalty is evaluated keep their roles and stake. Invalid operations still fail. This exemption also applies to oversized batches.
+- A node that has already been demoted to a regular writer by `REMOVE_INDEXER` is subject to the regular writer penalty.
+- A regular writer pays `FEE * invalidOperations`, capped at the amount staked. Oversized batches count as `BATCH_SIZE` invalid operations.
+- The protocol burns the penalty, returns the remaining stake to the writer's liquid balance and changes the role to whitelisted.
 
 ## Note on the `bs` field in TX
 - `bs` identifies the subnet bootstrap, mapped in MSB to the subnet creator address.

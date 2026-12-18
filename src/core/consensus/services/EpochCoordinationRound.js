@@ -301,6 +301,11 @@ export class EpochCoordinationRound {
      * @returns {Promise<void>}
      */
     async #handleInitializeVdf(roundContext, epochStateMachine) {
+        if (!this.#state.isIndexer()) {
+            await roundContext.finishAndScheduleNextRound(this.#roundIntervalMs);
+            return;
+        }
+
         const { currentEpochHash, vdfDifficulty, vdfDiscriminantSize, currentEpoch } = roundContext;
 
         const challenge = createMessage(

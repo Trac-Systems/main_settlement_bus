@@ -1,0 +1,201 @@
+import test from 'brittle';
+import b4a from 'b4a';
+import sinon from 'sinon';
+import Hypercore from 'hypercore';
+import crypto from 'hypercore-crypto';
+import compactEncoding from 'compact-encoding';
+import { wire } from 'hypercore/lib/messages.js';
+import remote from 'hypercore/lib/fully-remote-proof.js';
+import { StateEventQueue } from '../../../../src/core/state/StateEventQueue.js';
+import { createStateApi } from './stateApiTestHelpers.js';
+
+test('StateApi emits pending events once their required view length is signed', t => {
+    const { state, view } = createStateApi();
+    const events = [];
+    state._stateEventQueue = new StateEventQueue();
+    state._emitEvent = (...args) => events.push(args);
+    state._stateEventQueue.enqueue([{ type: 'config', args: [1, 2] }], 8);
+    state._stateEventQueue.enqueue([{ type: 'later' }], 9);
+    state.handleViewUpdate();
+    t.alike(events, []);
+    state.handleViewUpdate(8);
+    t.alike(events, [['config', 1, 2]]);
+    view.core.signedLength = 9;
+    state.handleViewUpdate();
+    state.handleViewUpdate();
+    t.alike(events, [['config', 1, 2], ['later']]);
+});
+
+test('StateApi authorizes an epoch inside the write queue at the next available position', async t => {
+    const { state, base } = createStateApi();
+    const first = b4a.from('transaction');
+    const epoch = b4a.from('epoch');
+    const writes = [];
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    base.append = async payload => {
+        if (payload === first) await pending;
+        writes.push(payload);
+        return ++base.local.length;
+    };
+    const authorize = sinon.spy(async () => {
+        t.alike(writes, [first], 'the earlier transaction has finished and the epoch has not been written');
+    });
+
+    const firstWrite = state.append(first);
+    const epochWrite = state.appendEpoch(epoch, authorize);
+    t.absent(authorize.called);
+    release();
+    t.is(await firstWrite, 1);
+    t.is(await epochWrite, 2);
+    t.ok(authorize.calledOnceWithExactly({ writerKey: base.local.key.toString('hex'), from: 1 }));
+    t.alike(writes, [first, epoch]);
+});
+
+test('StateApi skips an unauthorized epoch and continues processing writes', async t => {
+    const { state, base } = createStateApi();
+    base.append = sinon.stub().resolves(1);
+    const deny = sinon.stub().rejects(new Error('selection expired'));
+    await t.exception(() => state.appendEpoch(b4a.from('expired'), deny), /selection expired/);
+    t.absent(base.append.called);
+    const next = b4a.from('next');
+    t.is(await state.append(next), 1);
+    t.ok(base.append.calledOnceWithExactly(next));
+});
+
+async function publisher(t) {
+    const { state, base } = createStateApi();
+    const core = new Hypercore(await t.tmp(), { compat: false });
+    t.teardown(() => core.close(), { order: 1 });
+    await core.ready();
+    base.local = core;
+    base.append = async batch => (await core.append(batch)).length;
+    return { state, base, core };
+}
+
+test('StateApi creates a verifiable receipt per transaction at the correct offset', async t => {
+    const { state, core } = await publisher(t);
+    await core.append(b4a.from('prior block'));
+    const batch = [b4a.from('first'), b4a.from('second')];
+    const hashes = ['aa'.repeat(32), 'bb'.repeat(32)];
+    const snapshot = sinon.spy(core, 'snapshot');
+    const receipts = await state.appendWithProofOfPublication(batch, hashes);
+    t.is(receipts.length, 2);
+    t.ok(snapshot.calledOnce);
+    t.ok(snapshot.firstCall.returnValue.closed, 'the publication snapshot is closed');
+    t.ok(receipts[0].timestamp instanceof Date);
+    for (const [i, receipt] of receipts.entries()) {
+        t.is(receipt.txHash, hashes[i]);
+        t.alike(receipt.completeTx, batch[i]);
+        t.is(receipt.blockNumber, i + 1);
+        t.is(receipt.timestamp, receipts[0].timestamp);
+        t.is(receipt.proofError, null);
+        const { proof } = await state.verifyProofOfPublication(receipt.proof);
+        t.alike(proof.block.value, batch[i]);
+        t.is(proof.block.index, i + 1);
+        t.is(proof.upgrade.length, 3);
+    }
+});
+
+test('StateApi rejects publication proofs with missing required fields or inconsistent identity and contents', async t => {
+    const { state, core } = await publisher(t);
+    const [receipt] = await state.appendWithProofOfPublication([b4a.from('tx')], ['aa'.repeat(32)]);
+    const { proof } = await state.verifyProofOfPublication(receipt.proof);
+    const invalid = /Proof of publication verification failed/;
+    const wrongKey = b4a.from(receipt.proof);
+    wrongKey[0] ^= 1;
+    await t.exception(() => state.verifyProofOfPublication(wrongKey), invalid);
+
+    for (const change of [
+        { manifest: null },
+        { manifest: { ...proof.manifest, allowPatch: true } },
+        { block: null },
+        { upgrade: null },
+        { upgrade: { ...proof.upgrade, start: 1 } },
+        { block: { ...proof.block, value: b4a.from('different') } },
+    ]) {
+        const data = compactEncoding.encode(wire.data, { ...proof, ...change });
+        const bytes = b4a.concat([core.discoveryKey, data]);
+        await t.exception(() => state.verifyProofOfPublication(bytes), invalid);
+    }
+});
+
+test('StateApi requires a signed head beyond the inherited Hypercore prologue', async t => {
+    const { state, core: source } = await publisher(t);
+    await source.append(['first', 'second']);
+    const prologue = { length: source.length, hash: await source.treeHash() };
+    const keyPair = crypto.keyPair();
+    const writer = new Hypercore(await t.tmp(), {
+        keyPair, manifest: { signers: [{ publicKey: keyPair.publicKey }], prologue },
+    });
+    t.teardown(() => writer.close(), { order: 1 });
+    await writer.ready();
+    await writer.core.copyPrologue(source.state);
+    const block = await source.get(0);
+    const inherited = await remote.proof(writer, { index: 0, block });
+    await t.exception(() => state.verifyProofOfPublication(inherited), /Proof of publication verification failed/);
+
+    await writer.append('third');
+    const signed = await remote.proof(writer, { index: 0, block });
+    const { proof } = await state.verifyProofOfPublication(signed);
+    t.alike(proof.block.value, block);
+    t.alike(proof.manifest.prologue, prologue);
+});
+
+test('StateApi reports failed publication proofs separately and retains later valid receipts', async t => {
+    const { state, base, core } = await publisher(t);
+    const batch = ['absent', 'error', 'unknown', 'present'].map(value => b4a.from(value));
+    const hashes = ['a', 'b', 'c', 'd'];
+    let snapshot;
+    base.local = {
+        snapshot() {
+            snapshot = core.snapshot();
+            const get = sinon.stub(snapshot, 'get').callThrough();
+            get.withArgs(0).resolves(null);
+            const proof = sinon.stub(snapshot, 'proof').callThrough();
+            proof.onFirstCall().rejects(new Error('read failed'));
+            proof.onSecondCall().callsFake(() => Promise.reject(null));
+            return snapshot;
+        },
+    };
+    const log = sinon.stub(console, 'error');
+    let receipts;
+    try {
+        receipts = await state.appendWithProofOfPublication(batch, hashes);
+    } finally {
+        log.restore();
+    }
+
+    t.ok(snapshot.closed);
+    t.ok(snapshot.get.calledWithExactly(0, { raw: true, wait: false }));
+    t.alike(receipts.map(r => r.txHash), hashes);
+    t.alike(receipts.map(r => r.completeTx), batch);
+    t.alike(receipts.slice(0, 3).map(r => r.proof), [null, null, null]);
+    t.alike(receipts.map(r => r.proofError), [
+        'Missing raw block after append (block=0, start=0, end=4)',
+        'Proof generation failed (block=1, start=0, end=4): read failed',
+        'Proof generation failed (block=2, start=0, end=4): unknown error',
+        null,
+    ]);
+    const { proof } = await state.verifyProofOfPublication(receipts[3].proof);
+    t.alike(proof.block.value, batch[3]);
+    t.ok(log.calledOnceWithExactly('appendWithProof completed with 3 proof failures (batch=4)'));
+});
+
+test('StateApi propagates append and raw read errors and closes the snapshot after a failed read', async t => {
+    const { state, base } = createStateApi();
+    const batch = [b4a.from('tx')];
+    const snapshot = {
+        ready: sinon.stub().resolves(),
+        get: sinon.stub().rejects(new Error('read failed')),
+        close: sinon.stub().resolves(),
+    };
+    base.local.snapshot = sinon.stub().returns(snapshot);
+    base.append = sinon.stub().rejects(new Error('append failed'));
+    const publish = () => state.appendWithProofOfPublication(batch, ['hash']);
+    await t.exception(publish, /append failed/);
+    t.absent(base.local.snapshot.called);
+    base.append.resolves(1);
+    await t.exception(publish, /read failed/);
+    t.ok(snapshot.close.calledOnce);
+});

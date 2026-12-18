@@ -1,7 +1,7 @@
 import ReadyResource from 'ready-resource';
 import Autobase from 'autobase';
 import Hyperbee from 'hyperbee';
-import { ACK_INTERVAL, AUTOBASE_VALUE_ENCODING, EventType, HYPERBEE_KEY_ENCODING, HYPERBEE_VALUE_ENCODING, TRAC_NAMESPACE } from '../../utils/constants.js';
+import { ACK_INTERVAL, AUTOBASE_VALUE_ENCODING, CustomEventType, EventType, HYPERBEE_KEY_ENCODING, HYPERBEE_VALUE_ENCODING, TRAC_NAMESPACE } from '../../utils/constants.js';
 import { sleep } from '../../utils/helpers.js';
 import StateValidationSchema from './validators/StateValidationSchema.js';
 import PQueue from 'p-queue';
@@ -69,6 +69,7 @@ class State extends StateBase {
     _activeWriterCountCache = new Map();
     _stateEventQueue = new StateEventQueue();
     _viewUpdateListener;
+    _localIndexerUpdate = () => this._emitEvent(CustomEventType.LOCAL_INDEXER_UPDATE);
     _confirmationWatch = null;
 
     /**
@@ -130,6 +131,7 @@ class State extends StateBase {
         this._confirmationWatch?.stop();
 
         this._base.off('update', this._viewUpdateListener);
+        this._base.off(EventType.FAST_FORWARD, this._localIndexerUpdate);
         this._stateEventQueue.clear();
         this.removeAllListeners();
 
@@ -156,13 +158,16 @@ class State extends StateBase {
     async _listeners() {
         this._base.on(EventType.IS_INDEXER, () => {
             console.log("Current node is an indexer");
+            this._localIndexerUpdate();
         });
 
-        this._base.on(EventType.IS_NON_INDEXER, async () => {
-            // Prevent further actions if closing is in progress
-            // The reason is that getNodeEntry is async and may cause issues if we will access state after closing
+        this._base.on(EventType.IS_NON_INDEXER, () => {
             console.log("Current node is not an indexer anymore");
+            this._localIndexerUpdate();
         });
+
+        // A fast-forward can skip both membership and genesis operations in apply.
+        this._base.on(EventType.FAST_FORWARD, this._localIndexerUpdate);
 
         this._base.on(EventType.WRITABLE, async () => {
             console.log("Current node is writable");

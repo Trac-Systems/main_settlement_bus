@@ -109,23 +109,21 @@ export function encode(node) {
 }
 
 /**
- * Decodes a node entry buffer into an object with its writing key and role flags.
- *
- * The node entry buffer format is:
- *   [NODE_ROLE_MASK(1)][WRITING_KEY(32)][BALANCE(16)][LICENSE(4)][STAKED_BALANCE(16)]
- *   - The first byte is a bitmask indicating the node's roles (whitelisted, writer, indexer).
- *   - The remaining bytes are the node's writing key.
+ * @typedef {object} NodeEntry
+ * @property {Buffer} wk Writing key.
+ * @property {boolean} isWhitelisted
+ * @property {boolean} isWriter
+ * @property {boolean} isIndexer
+ * @property {Buffer} balance Available balance in atomic units.
+ * @property {Buffer} license Encoded license ID.
+ * @property {Buffer} stakedBalance Staked balance in atomic units.
+ */
+
+/**
+ * Decodes the role mask, writing key, balance, license ID and staked balance.
  *
  * @param {Buffer} nodeEntry - The encoded node entry buffer.
- * @returns {Object|null} An object with:
- *   - wk: Buffer containing the writing key.
- *   - isWhitelisted: Boolean indicating if the node is whitelisted.
- *   - isWriter: Boolean indicating if the node is a writer.
- *   - isIndexer: Boolean indicating if the node is an indexer.
- *   - balance: Buffer representing the balance in its atomic unit.
- *   - license: Buffer representing the license ID
- *   - stakedBalance: Buffer representing the staked balance in its atomic unit.
- *   Returns null if the buffer is invalid or an error occurs.
+ * @returns {NodeEntry|null} Decoded node, or `null` if the record cannot be decoded.
  */
 export function decode(nodeEntry) {
     if (!isBufferValid(nodeEntry, NODE_ENTRY_SIZE)) {

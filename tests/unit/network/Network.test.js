@@ -174,8 +174,9 @@ async function loadNetwork({ isIndexer = false, currentEpoch = null, indexerCoun
     class EpochCoordinatorServiceMock {
         constructor() {
             epochCoordinatorServiceInstance = this;
-            this.start = sinon.stub();
-            this.stop = sinon.stub();
+            this.coordinationEnabled = false;
+            this.start = sinon.stub().callsFake(() => { this.coordinationEnabled = true; });
+            this.stop = sinon.stub().callsFake(() => { this.coordinationEnabled = false; });
         }
 
         async ready() {}
@@ -505,7 +506,12 @@ if (isBareRuntime) {
         });
 
         state.emit(CustomEventType.IS_INDEXER, publicKey);
-        await Promise.resolve(); // IS_INDEXER handlers await indexerCount / getCurrentEpoch.
+        await Promise.resolve();
+        t.absent(epochCoordinatorServiceInstance.start.called, 'apply can precede local membership');
+
+        state.isIndexer = () => true;
+        state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
+        await Promise.resolve();
 
         t.is(epochCoordinatorServiceInstance.start.callCount, 1, 'local indexer promotion starts the coordinator');
         await network.close();
@@ -523,10 +529,52 @@ if (isBareRuntime) {
 
         state.emit(CustomEventType.IS_NON_INDEXER, publicKey);
         await Promise.resolve();
+        t.absent(epochCoordinatorServiceInstance.stop.called, 'apply alone cannot revoke local membership');
+        state.isIndexer = () => false;
+        state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
 
         t.is(epochCoordinatorServiceInstance.stop.callCount, 1, 'local indexer demotion stops the coordinator');
         t.absent(indexerConnectionManagerInstance.setMax.called, 'local indexer demotion does not refresh connection capacity');
         await network.close();
+    });
+
+    test('Network reconciles skipped genesis and ignores repeated local role signals', async t => {
+        const { network, state, epochCoordinatorServiceInstance: coordinator } = await loadNetwork({ isIndexer: true });
+        t.teardown(() => network.close());
+        state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
+        await Promise.resolve();
+        t.absent(coordinator.start.called, 'no signed genesis yet');
+
+        state.getCurrentEpoch = async () => 0n;
+        state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
+        state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
+        await Promise.resolve();
+        t.is(coordinator.start.callCount, 1, 'a fast-forward can include genesis without changing the role');
+
+        state.isIndexer = () => false;
+        state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
+        state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
+        t.is(coordinator.stop.callCount, 1);
+    });
+
+    test('Network discards an epoch read completed after demotion or shutdown', async t => {
+        const { network, state, epochCoordinatorServiceInstance: coordinator } = await loadNetwork();
+        t.teardown(() => network.close());
+        for (const closing of [false, true]) {
+            const epoch = Promise.withResolvers();
+            state.isIndexer = () => true;
+            state.getCurrentEpoch = () => epoch.promise;
+            state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
+            if (closing) {
+                await network.close();
+            } else {
+                state.isIndexer = () => false;
+                state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
+            }
+            epoch.resolve(0n);
+            await Promise.resolve();
+            t.absent(coordinator.start.called);
+        }
     });
 
     test('Network#disconnectValidatorPeer clears pending validator attempts', async t => {
@@ -1058,6 +1106,7 @@ if (isBareRuntime) {
             CustomEventType.IS_INDEXER,
             CustomEventType.UNWRITABLE,
             CustomEventType.IS_NON_INDEXER,
+            CustomEventType.LOCAL_INDEXER_UPDATE,
             CustomEventType.GENESIS_EPOCH_CREATED,
         ];
         const otherListener = sinon.spy();
@@ -1067,7 +1116,7 @@ if (isBareRuntime) {
             const { network } = await loadNetwork({ state });
             t.teardown(() => network.close());
             for (const event of events) {
-                t.is(state.listenerCount(event), event === CustomEventType.IS_INDEXER ? 3 : 2);
+                t.is(state.listenerCount(event), 2);
             }
             const closing = network.close();
             for (const event of events) {
