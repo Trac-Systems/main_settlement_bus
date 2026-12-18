@@ -1,7 +1,7 @@
 {
   "name": "trac-msb",
   "main": "msb.mjs",
-  "version": "0.3.0-beta.8",
+  "version": "0.3.0-beta.9",
   "pear": {
     "name": "trac-msb",
     "type": "terminal"
@@ -57,9 +57,10 @@
     "bare-os": "^3.6.1",
     "bare-pipe": "^4.1.0",
     "bare-readline": "1.0.7",
-    "bare-runtime": "^1.31.0",
+    "bare-runtime": "^1.40.0",
+    "bare-sidecar": "^0.5.18",
     "bare-subprocess": "^5.1.5",
-    "bare-thread": "^1.2.2",
+    "bare-thread": "^1.4.1",
     "bare-tty": "5.0.2",
     "bare-url": "^2.4.3",
     "bare-utils": "1.5.1",
