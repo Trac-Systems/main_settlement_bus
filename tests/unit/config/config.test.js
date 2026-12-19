@@ -121,3 +121,33 @@ test('Config: invalid dhtBootstrap override fails early', t => {
         /MainSettlementBus Config: dhtBootstrap entries must be non-empty strings\./
     );
 });
+
+test('Config: home router mode is off by default and leaves every network default unchanged', t => {
+    for (const environment of [ENV.MAINNET, ENV.DEVELOPMENT, ENV.TESTNET1]) {
+        const preset = createConfig(environment, {});
+        const off = createConfig(environment, { homeRouter: false });
+        for (const config of [preset, off]) {
+            t.is(config.homeRouter, false, `${environment}: off`);
+            t.is(config.randomPunchInterval, undefined, `${environment}: library punch interval`);
+            t.is(config.deferRandomPunch, undefined, `${environment}: library punch timing`);
+        }
+        t.is(off.maxPeers, preset.maxPeers, `${environment}: peers unchanged`);
+        t.is(off.maxParallel, preset.maxParallel, `${environment}: parallel unchanged`);
+        t.is(off.maxServerConnections, preset.maxServerConnections);
+        t.is(off.maxClientConnections, preset.maxClientConnections);
+    }
+});
+
+test('Config: home router mode stops random-port punching and lowers parallel attempts', t => {
+    const config = createConfig(ENV.TESTNET1, { homeRouter: true });
+    t.is(config.homeRouter, true);
+    t.is(config.randomPunchInterval, Infinity);
+    t.is(config.deferRandomPunch, true);
+    t.is(config.maxParallel, 3);
+    t.is(config.maxPeers, 32);
+    // Lower explicit limits stay as given.
+    const low = createConfig(ENV.TESTNET1, { homeRouter: true, maxPeers: 8, maxParallel: 2 });
+    t.is(low.maxPeers, 8);
+    t.is(low.maxParallel, 2);
+    t.exception(() => createConfig(ENV.TESTNET1, { homeRouter: 'yes' }), /homeRouter must be a boolean/);
+});

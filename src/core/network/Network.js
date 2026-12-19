@@ -201,7 +201,9 @@ class Network extends ReadyResource {
                 maxPeers: this.#config.maxPeers,
                 maxParallel: this.#config.maxParallel,
                 maxServerConnections: this.#config.maxServerConnections,
-                maxClientConnections: this.#config.maxClientConnections
+                maxClientConnections: this.#config.maxClientConnections,
+                randomPunchInterval: this.#config.randomPunchInterval,
+                deferRandomPunch: this.#config.deferRandomPunch
             });
 
             this.#rateLimiter = new TransactionRateLimiterService(this.#swarm, this.#config);
