@@ -140,6 +140,16 @@ npm run start -- --stores-directory <stores_directory> --network testnet
 
 Supported network values are `mainnet`, `development`, `testnet1`, and `testnet` (`testnet` maps to `testnet1`).
 
+### Home router mode (opt-in)
+
+For nodes on home internet connections whose small routers drop DNS and web traffic while the node connects to many
+peers. Off by default; off keeps every network setting unchanged. On: at most 32 peers, at most 3 parallel connection
+attempts and no random-port NAT punching (peers that would need it are skipped). Turn it on in any of three ways:
+
+- environment: `TRAC_HOME_ROUTER=1` (accepts 1/0, true/false, yes/no, on/off) for this node or any app that embeds MSB;
+- CLI flag: `npm run start -- --home-router`;
+- code: `createConfig(environment, { homeRouter: true })`. An explicit `homeRouter` option wins over the environment.
+
 ### RPC-enabled node
 
 #### RPC with .env file
