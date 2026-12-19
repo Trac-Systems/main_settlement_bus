@@ -59,7 +59,7 @@ async function readTransactionEvents(snapshot, prefix, events, from, ready) {
  * Resolve every notification against one checkout. Hyperbee sequence numbers
  * are zero-based, so the first new record is at the previous signed length.
  */
-export async function readSignedEvents(view, prefix, { events, from, to, fastForward }) {
+export async function readSignedEvents(view, prefix, { events, from, to, fastForward, resync }) {
     const snapshot = view.checkout(to);
     try {
         const ready = new Map();
@@ -67,7 +67,7 @@ export async function readSignedEvents(view, prefix, { events, from, to, fastFor
             const initial = await readEpoch(snapshot, 0n, from, prefix);
             if (initial) ready.set(GENESIS_EPOCH_CREATED, initial);
         }
-        if (fastForward || events.some(event => event.type === EPOCH_CREATED)) {
+        if (fastForward || resync || events.some(event => event.type === EPOCH_CREATED)) {
             const current = await snapshot.get(EntryType.EPOCH_CURRENT, READ_OPTIONS);
             if (current && current.seq >= from) {
                 const epoch = current.value.readBigUInt64BE();
@@ -76,15 +76,18 @@ export async function readSignedEvents(view, prefix, { events, from, to, fastFor
             }
         }
 
-        if (fastForward && !events.some(event => event.type === CONSENSUS_CONFIG_CHANGED)) {
+        await readTransactionEvents(snapshot, prefix, events, from, ready);
+        if ((fastForward || resync) && !events.some(event => event.type === CONSENSUS_CONFIG_CHANGED && ready.has(event.txHash))) {
             const config = await snapshot.get(EntryType.CONSENSUS_CONFIG_CURRENT, READ_OPTIONS);
             if (config && config.seq >= from && config.value.readUInt32BE() > 0) {
                 ready.set(CONSENSUS_CONFIG_CHANGED, { type: CONSENSUS_CONFIG_CHANGED, seq: config.seq });
             }
         }
 
-        await readTransactionEvents(snapshot, prefix, events, from, ready);
-        return [...ready.values()].sort((a, b) => a.seq - b.seq);
+        const ordered = [...ready.values()].sort((a, b) => a.seq - b.seq);
+        // Evicted membership changes no longer have a transaction hash to check.
+        if (resync) ordered.push({ type: CustomEventType.MEMBERSHIP_RESYNC });
+        return ordered;
     } finally {
         await snapshot.close();
     }

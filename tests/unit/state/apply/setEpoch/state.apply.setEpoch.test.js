@@ -9,6 +9,7 @@ import {
     setupSetEpochScenario
 } from './setEpochScenarioHelpers.js';
 import { EntryType, CustomEventType } from '../../../../../src/utils/constants.js';
+import { MAX_PENDING_EVENTS, StateEventQueue } from '../../../../../src/core/state/StateEventQueue.js';
 import { decodeEpochRecord, safeDecodeEpochProofV1 } from '../../../../../src/codecs/apply/applyOperationCodec.js';
 import { uint64ToBuffer } from '../../../../../src/utils/buffer.js';
 
@@ -74,6 +75,27 @@ test('State.apply SET_EPOCH publishes the latest signed epoch when catching up s
         second,
         [{ epoch: uint64ToBuffer(3n), proposerAddress: wallet.address }],
     ]);
+});
+
+test('State.apply SET_EPOCH recovers an evicted notification from the signed epoch proof', async t => {
+    const context = await setupSetEpochScenario(t);
+    const { state, base, wallet } = context.adminBootstrap;
+    const queue = new StateEventQueue({ warn: () => {} });
+    state._stateEventQueue = queue;
+    queue.clear(base.view.core.length);
+    const epochs = [];
+    state.on(CustomEventType.EPOCH_CREATED, event => epochs.push(event));
+    await appendAndUpdate(base, await buildSetEpochPayload(context, { epoch: 1n }));
+    const length = base.view.core.length;
+    for (let i = 0; i < MAX_PENDING_EVENTS; i++) {
+        queue.enqueue([{ type: CustomEventType.UNWRITABLE }], length + i + 1, length + i);
+    }
+
+    await state.handleViewUpdate(length - 1, base.view);
+    t.alike(epochs, []);
+    await state.handleViewUpdate(length, base.view);
+    await state.handleViewUpdate(length, base.view);
+    t.alike(epochs, [{ epoch: uint64ToBuffer(1n), proposerAddress: wallet.address }]);
 });
 
 test('State.apply SET_EPOCH: rejects a previous_epoch_record_hash mismatch', async t => {

@@ -7,7 +7,7 @@ import compactEncoding from 'compact-encoding';
 import { wire } from 'hypercore/lib/messages.js';
 import remote from 'hypercore/lib/fully-remote-proof.js';
 import { address } from 'trac-crypto-api';
-import { StateEventQueue } from '../../../../src/core/state/StateEventQueue.js';
+import { MAX_PENDING_EVENTS, StateEventQueue } from '../../../../src/core/state/StateEventQueue.js';
 import nodeEntry from '../../../../src/core/state/utils/nodeEntry.js';
 import { NodeRole } from '../../../../src/core/state/utils/roles.js';
 import { CustomEventType, EntryType } from '../../../../src/utils/constants.js';
@@ -77,6 +77,33 @@ test('StateApi fast-forward picks up a new consensus config once and ignores old
         await state.handleViewUpdate(length);
     }
     t.alike(events, [[CustomEventType.CONSENSUS_CONFIG_CHANGED]]);
+});
+
+test('StateApi recovers the signed config and requests one membership refresh after overflow', async t => {
+    const { state, view } = createStateApi();
+    const queue = new StateEventQueue({ warn: () => {} });
+    state._stateEventQueue = queue;
+    const events = [];
+    state._emitEvent = type => events.push(type);
+    const type = CustomEventType.CONSENSUS_CONFIG_CHANGED;
+    const config = { value: b4a.from([0, 0, 0, 2]), seq: 8 };
+    const get = sinon.stub().callsFake(key => key === EntryType.CONSENSUS_CONFIG_CURRENT ? config : null);
+    view.checkout = sinon.spy(() => ({ get, close: async () => {} }));
+    queue.clear(7);
+    queue.enqueue([{ type, txHash: 'evicted' }], 10, 7);
+    for (let i = 0; i < MAX_PENDING_EVENTS; i++) {
+        queue.enqueue([{ type, txHash: 'reverted' }], 11 + i, 10 + i);
+    }
+
+    await state.handleViewUpdate(9);
+    t.absent(view.checkout.called);
+    get.onFirstCall().rejects(new Error('signed block unavailable'));
+    await t.exception(() => state.handleViewUpdate(11), /signed block unavailable/);
+    t.alike(events, [], 'no notifications on a failed read');
+    await state.handleViewUpdate(11);
+    await state.handleViewUpdate(12);
+    t.alike(events, [type, CustomEventType.MEMBERSHIP_RESYNC]);
+    t.absent(get.calledWith('evicted'), 'recovery uses the signed pointer');
 });
 
 test('StateApi authorizes an epoch inside the write queue at the next available position', async t => {

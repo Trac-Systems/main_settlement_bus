@@ -202,6 +202,10 @@ async function loadNetwork({ isIndexer = false, currentEpoch = null, indexerCoun
             return this.exists(publicKey);
         }
 
+        connectedPeers() {
+            return Array.from(this.indexers);
+        }
+
         async ready() {}
         async close() {}
     }
@@ -825,6 +829,67 @@ if (isBareRuntime) {
         t.teardown(async () => await network.close());
     });
 
+    test('Network refreshes tracked and pending peers from signed roles after queue overflow', async t => {
+        const {
+            network, state, swarmInstance,
+            validatorConnectionManagerInstance: validators,
+            indexerConnectionManagerInstance: indexers,
+        } = await loadNetwork({ indexerCount: 3 });
+        t.teardown(() => network.close());
+        const [promoted, demoted, revoked, retained, pending, admin] = ['aa', 'bb', 'cc', 'dd', 'ee', 'ff'].map(hex => hex.repeat(32));
+        validators.add(promoted);
+        validators.add(revoked);
+        validators.add(retained);
+        validators.add(admin);
+        indexers.add(demoted);
+        indexers.add(admin);
+        await network.tryConnect(pending, 'indexer');
+        for (const key of [revoked, promoted]) swarmInstance.peers.set(key, createPeerInfo(b4a.from(key, 'hex')));
+        state.getNodeEntry = sinon.spy(async address => {
+            const key = tracCryptoApi.address.decode(address).toString('hex');
+            return { isIndexer: key === promoted || key === admin, isWriter: key !== revoked };
+        });
+        state.isValidatorAddress = async address => tracCryptoApi.address.decode(address).toString('hex') === admin;
+
+        state.emit(CustomEventType.MEMBERSHIP_RESYNC);
+        await new Promise(resolve => setImmediate(resolve));
+        t.is(state.getNodeEntry.callCount, 6);
+        t.absent(validators.exists(promoted));
+        t.absent(validators.exists(revoked));
+        t.ok(validators.exists(retained));
+        t.ok(validators.exists(admin), 'the eligible admin can hold both roles');
+        t.absent(indexers.remove.calledWith(admin));
+        t.ok(swarmInstance.leavePeer.calledOnceWithExactly(b4a.from(revoked, 'hex')));
+        t.ok(indexers.remove.calledWith(demoted));
+        t.absent(network.isConnectionPending(pending));
+        t.ok(indexers.setMax.calledWith(2));
+    });
+
+    test('Network coalesces membership refreshes and retries failed signed reads', async t => {
+        const { network, state, validatorConnectionManagerInstance: validators } = await loadNetwork();
+        const key = 'aa'.repeat(32);
+        validators.add(key);
+        const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        t.teardown(async () => {
+            clock.restore();
+            await network.close();
+        });
+        const first = Promise.withResolvers();
+        state.getNodeEntry = sinon.stub();
+        state.getNodeEntry.onFirstCall().returns(first.promise);
+        state.getNodeEntry.onSecondCall().rejects(new Error('signed block unavailable'));
+        state.getNodeEntry.onThirdCall().resolves({ isWriter: false, isIndexer: false });
+        for (let i = 0; i < 10; i++) state.emit(CustomEventType.MEMBERSHIP_RESYNC);
+        t.is(state.getNodeEntry.callCount, 1, 'only one read in flight');
+        first.resolve({ isWriter: true, isIndexer: false });
+        await clock.tickAsync(999);
+        t.is(state.getNodeEntry.callCount, 2, 'one more pass for overlapping notifications');
+        t.ok(validators.exists(key), 'a failed read does not revoke a role');
+        await clock.tickAsync(1);
+        t.is(state.getNodeEntry.callCount, 3);
+        t.absent(validators.exists(key));
+    });
+
     for (const kind of ['proposal', 'approval', 'REQUEST', 'REPLY']) {
         test(`Network bans the transport peer after a real ${kind} identity mismatch`, async t => {
             const context = await loadNetwork();
@@ -1106,6 +1171,7 @@ if (isBareRuntime) {
             CustomEventType.IS_INDEXER,
             CustomEventType.UNWRITABLE,
             CustomEventType.IS_NON_INDEXER,
+            CustomEventType.MEMBERSHIP_RESYNC,
             CustomEventType.LOCAL_INDEXER_UPDATE,
             CustomEventType.GENESIS_EPOCH_CREATED,
         ];

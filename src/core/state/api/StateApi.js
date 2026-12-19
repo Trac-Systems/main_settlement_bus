@@ -279,10 +279,11 @@ export const stateApi = baseState => class extends baseState {
      * Reads the node's signed roles, balances and license.
      *
      * @param {string} address Bech32m wallet address.
+     * @param {object} [options] Read options forwarded to the signed checkout.
      * @returns {Promise<NodeEntry|null>} Decoded node, or `null` for a missing or invalid record.
      */
-    async getNodeEntry(address) {
-        const nodeEntry = await this.getSigned(address);
+    async getNodeEntry(address, options) {
+        const nodeEntry = await this.getSigned(address, options);
         return nodeEntry ? nodeEntryUtils.decode(nodeEntry) : null;
     }
 
