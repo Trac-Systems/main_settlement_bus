@@ -1,5 +1,6 @@
 import test from 'brittle';
 import b4a from 'b4a';
+import process from 'process';
 
 import { createConfig, ENV } from '../../../src/config/env.js';
 
@@ -150,4 +151,35 @@ test('Config: home router mode stops random-port punching and lowers parallel at
     t.is(low.maxPeers, 8);
     t.is(low.maxParallel, 2);
     t.exception(() => createConfig(ENV.TESTNET1, { homeRouter: 'yes' }), /homeRouter must be a boolean/);
+});
+
+test('Config: TRAC_HOME_ROUTER turns home router mode on without code changes; an explicit option wins', t => {
+    const saved = process.env.TRAC_HOME_ROUTER;
+    t.teardown(() => {
+        if (saved === undefined) delete process.env.TRAC_HOME_ROUTER;
+        else process.env.TRAC_HOME_ROUTER = saved;
+    });
+    delete process.env.TRAC_HOME_ROUTER;
+    const unset = createConfig(ENV.MAINNET, {});
+    t.is(unset.homeRouter, false, 'unset = off');
+    t.is(unset.randomPunchInterval, undefined);
+
+    process.env.TRAC_HOME_ROUTER = '1';
+    const on = createConfig(ENV.MAINNET, {});
+    t.is(on.homeRouter, true, 'TRAC_HOME_ROUTER=1 = on');
+    t.is(on.randomPunchInterval, Infinity);
+    t.is(on.deferRandomPunch, true);
+    t.is(on.maxPeers, Math.min(unset.maxPeers, 32));
+    t.is(on.maxParallel, Math.min(unset.maxParallel, 3));
+    t.is(createConfig(ENV.MAINNET, { homeRouter: false }).homeRouter, false, 'explicit off wins over the environment');
+
+    for (const value of ['0', 'false', 'no', 'off', '']) {
+        process.env.TRAC_HOME_ROUTER = value;
+        t.is(createConfig(ENV.MAINNET, {}).homeRouter, false, `TRAC_HOME_ROUTER=${value} = off`);
+    }
+    process.env.TRAC_HOME_ROUTER = 'off';
+    t.is(createConfig(ENV.MAINNET, { homeRouter: true }).homeRouter, true, 'explicit on wins over the environment');
+
+    process.env.TRAC_HOME_ROUTER = 'maybe';
+    t.exception(() => createConfig(ENV.MAINNET, {}), /TRAC_HOME_ROUTER must be one of/);
 });
