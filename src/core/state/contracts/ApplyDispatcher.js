@@ -9,6 +9,7 @@ const OVERSIZED_BATCH_PENALTY_MULTIPLIER = BATCH_SIZE;
 export const applyDispatcher = baseState => class extends /** @type {ApplyBase} */ (baseState) {
 
     async _apply(nodes, view, base) {
+        const previousLength = view.core?.length;
         const batch = view.batch();
         const postApplyEvents = [];
 
@@ -19,12 +20,10 @@ export const applyDispatcher = baseState => class extends /** @type {ApplyBase} 
             await batch.close();
         }
 
-        if (postApplyEvents.length !== 0) {
-            try {
-                this._stateEventQueue.enqueue(postApplyEvents, view.core.length);
-            } catch (error) {
-                this._safeLogApply('StateEventQueue', `Failed to queue post apply events: ${String(error)}`);
-            }
+        try {
+            this._stateEventQueue.enqueue(postApplyEvents, view.core?.length, previousLength);
+        } catch (error) {
+            this._safeLogApply('StateEventQueue', `Failed to queue post apply events: ${String(error)}`);
         }
     }
 

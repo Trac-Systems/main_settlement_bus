@@ -35,7 +35,7 @@ export default function banValidatorChangesScenario() {
             t.alike(writes.map(change => change.key), [address, wallet.address, tx]);
             t.alike(writes[2], putChange(tx, value));
             t.alike(changes.at(-1), {
-                type: ChangeType.QUEUE_EVENT, event: { type: CustomEventType.UNWRITABLE, args: [publicKey] }
+                type: ChangeType.QUEUE_EVENT, event: { txHash: tx, type: CustomEventType.UNWRITABLE, args: [publicKey] }
             });
             t.alike(events, [], 'preparing a ban has no external effects');
 
@@ -45,10 +45,10 @@ export default function banValidatorChangesScenario() {
             const length = base.view.core.length;
             t.is(length - start, 3, 'a replay in the same batch does not repeat the ban');
             // This harness binds the handler to a separate base, so drive signed updates explicitly.
-            state.handleViewUpdate(length - 1);
+            await state.handleViewUpdate(length - 1, base.view);
             t.alike(events, [], 'no event before confirmation');
-            state.handleViewUpdate(length);
-            state.handleViewUpdate(length);
+            await state.handleViewUpdate(length, base.view);
+            await state.handleViewUpdate(length, base.view);
             t.alike(events, [publicKey], 'one event for the accepted ban');
 
             await context.sync();

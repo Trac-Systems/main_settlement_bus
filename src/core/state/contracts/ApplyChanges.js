@@ -15,7 +15,7 @@ export const ChangeType = Object.freeze({
  * @typedef {PutChange |
  *   { type: typeof ChangeType.ADD_WRITER, key: Buffer, isIndexer: boolean } |
  *   { type: typeof ChangeType.REMOVE_WRITER, key: Buffer } |
- *   { type: typeof ChangeType.QUEUE_EVENT, event: { type: string, args: unknown[] } }} ApplyChange
+ *   { type: typeof ChangeType.QUEUE_EVENT, event: { type: string, args: unknown[], txHash?: string } }} ApplyChange
  */
 
 /** @returns {PutChange} */

@@ -185,7 +185,7 @@ export const handleApplyAddIndexerOperation = baseState => class extends baseSta
             putChange(pretendingAddressString, updatedNodeEntry),
             putChange(requesterAddressString, updatedAdminNodeEntry),
             putChange(txHashHexString, node.value),
-            { type: ChangeType.QUEUE_EVENT, event: { type: CustomEventType.IS_INDEXER, args: [pretendingPublicKey] } }
+            { type: ChangeType.QUEUE_EVENT, event: { txHash: txHashHexString, type: CustomEventType.IS_INDEXER, args: [pretendingPublicKey] } }
         ];
         return this._successApply(changes, `Indexer added addr:wk:tx - ${pretendingAddressString}:${decodedPretenderNodeEntry.wk.toString('hex')}:${txHashHexString}`);
     }

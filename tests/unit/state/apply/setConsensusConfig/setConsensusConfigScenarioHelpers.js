@@ -29,6 +29,9 @@ import {
 import { config } from '../../../../helpers/config.js';
 import { buildAddAdminRequesterPayload } from '../addAdmin/addAdminScenarioHelpers.js';
 
+// The harness applies to a separate view without signed checkpoints.
+const testStates = new WeakMap();
+
 export const GENESIS_DIFFICULTY = 55_000_000;
 export const GENESIS_DISCRIMINANT_BIT_SIZE = 2048;
 export const UPDATED_DIFFICULTY = 60_000_000;
@@ -46,16 +49,7 @@ export async function setupSetConsensusConfigScenario(
         stateOptions: { enableTxApplyLogs: false }
     });
 
-    for (const peer of context.peers) {
-        peer.base.on('update', () => {
-            // Test views do not create signed checkpoints. The next tick represents
-            // the point at which Autobase has published the updated view.
-            setImmediate(() => {
-                peer.state.handleViewUpdate(peer.base.view.core.length);
-            });
-        });
-    }
-
+    for (const peer of context.peers) testStates.set(peer.base, peer.state);
     seedBootstrapIndexer(context);
     t.teardown(async () => context.teardown());
 
@@ -111,12 +105,11 @@ export async function appendAndUpdate(base, payload) {
     await base.append(payload);
     await base.update();
     await eventFlush();
+    await testStates.get(base)?.handleViewUpdate(base.view.core.length, base.view);
 }
 
 export async function appendBatchAndUpdate(base, payloads) {
-    await base.append(payloads);
-    await base.update();
-    await eventFlush();
+    await appendAndUpdate(base, payloads);
 }
 
 export async function assertCurrentConfigId(t, base, expectedId) {

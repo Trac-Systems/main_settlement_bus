@@ -75,7 +75,7 @@ test('ADD_INDEXER and REMOVE_INDEXER prepare ordered changes and publish the rol
         t.alike(writes.map(change => change.key), keys);
         t.alike(writes.at(-1), putChange(tx, payload));
         t.alike(result.changes.at(-1), {
-            type: ChangeType.QUEUE_EVENT, event: { type: eventType, args: [publicKey] }
+            type: ChangeType.QUEUE_EVENT, event: { txHash: tx, type: eventType, args: [publicKey] }
         });
         t.is(events.length, eventCount, 'preparing a plan does not publish an event');
 
