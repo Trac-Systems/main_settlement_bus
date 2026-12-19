@@ -163,10 +163,10 @@ test('Config: home router mode stops random-port punching and lowers parallel at
 test('Config: TRAC_HOME_ROUTER turns home router mode on without code changes; an explicit option wins', t => {
     const saved = process.env.TRAC_HOME_ROUTER;
     t.teardown(() => {
-        if (saved === undefined) delete process.env.TRAC_HOME_ROUTER;
+        if (saved === undefined) Reflect.deleteProperty(process.env, 'TRAC_HOME_ROUTER');
         else process.env.TRAC_HOME_ROUTER = saved;
     });
-    delete process.env.TRAC_HOME_ROUTER;
+    Reflect.deleteProperty(process.env, 'TRAC_HOME_ROUTER');
     const unset = createConfig(ENV.MAINNET, {});
     t.is(unset.homeRouter, false, 'unset = off');
     t.is(unset.randomPunchInterval, undefined);
