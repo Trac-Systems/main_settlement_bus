@@ -2,12 +2,19 @@ import b4a from 'b4a'
 import { isDefined } from '../utils/type.js'
 import _ from 'lodash'
 import { BOOTSTRAP_BYTE_LENGTH, CHANNEL_BYTE_LENGTH } from '../utils/constants.js'
+import { homeRouterFromEnv } from './homeRouterEnv.js'
+
+// Opt-in profile for nodes behind home routers with small connection tables. Off by default; when off every value below
+// is the existing default. On: no random-port NAT punching (it sends up to 1,750 probes or opens up to 256 sockets per
+// attempt), the first punch waits one interval, and fewer peers and parallel connection attempts.
+export const HOME_ROUTER = Object.freeze({ maxPeers: 32, maxParallel: 3, randomPunchInterval: Infinity })
 
 export class Config {
     #options
     #config
     #bootstrap
     #channel
+    #homeRouter
 
     constructor(options = {}, config = {}) {
         this.#validate(options, config)
@@ -19,6 +26,8 @@ export class Config {
         this.#channel = this.#normalizeChannel(
             isDefined(options.channel) ? options.channel : config.channel
         )
+        // An explicit option wins; otherwise TRAC_HOME_ROUTER in the environment (read once, here).
+        this.#homeRouter = typeof options.homeRouter === 'boolean' ? options.homeRouter : homeRouterFromEnv()
     }
 
     get addressLength() {
@@ -108,13 +117,26 @@ export class Config {
     }
 
     get maxPeers() {
-        if (this.#isOverriden('maxPeers')) return this.#options.maxPeers
-        return this.#config.maxPeers
+        const value = this.#isOverriden('maxPeers') ? this.#options.maxPeers : this.#config.maxPeers
+        return this.homeRouter ? Math.min(value, HOME_ROUTER.maxPeers) : value
     }
 
     get maxParallel() {
-        if (this.#isOverriden('maxParallel')) return this.#options.maxParallel
-        return this.#config.maxParallel
+        const value = this.#isOverriden('maxParallel') ? this.#options.maxParallel : this.#config.maxParallel
+        return this.homeRouter ? Math.min(value, HOME_ROUTER.maxParallel) : value
+    }
+
+    get homeRouter() {
+        return this.#homeRouter
+    }
+
+    // Undefined keeps Hyperswarm's and HyperDHT's own defaults.
+    get randomPunchInterval() {
+        return this.homeRouter ? HOME_ROUTER.randomPunchInterval : undefined
+    }
+
+    get deferRandomPunch() {
+        return this.homeRouter ? true : undefined
     }
 
     get maxServerConnections() {
@@ -390,6 +412,10 @@ export class Config {
 
         if (isDefined(options.channel)) {
             this.#validateChannelOverride(options.channel);
+        }
+
+        if (isDefined(options.homeRouter) && typeof options.homeRouter !== 'boolean') {
+            throw new Error('MainSettlementBus Config: homeRouter must be a boolean.');
         }
 
         if (isDefined(options.storesDirectory)) {

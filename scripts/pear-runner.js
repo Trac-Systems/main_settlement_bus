@@ -1,4 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -79,10 +81,40 @@ const pipeWorkerStdio = (worker, hostProcess) => {
     }
 };
 
+// Bare 1.37-1.39 (the Bare inside bare-sidecar 0.5.16-0.5.18, which pear-runtime starts) end the
+// process while async WebAssembly work is pending, which silently stops the VDF solver and verifier.
+// Bare 1.40 does not. Start MSB on the bare-runtime binary instead of pear-runtime's sidecar.
+export const loadBareRuntime = async ({
+    resolveBare = () => createRequire(import.meta.url)('bare-runtime')(),
+    spawnProcess = spawn
+} = {}) => {
+    const bin = resolveBare();
+    try {
+        fs.accessSync(bin, fs.constants.X_OK);
+    } catch {
+        fs.chmodSync(bin, 0o755);
+    }
+    return {
+        default: {
+            run: (entrypoint, args) => {
+                const child = spawnProcess(bin, [entrypoint, ...args], {
+                    cwd: projectDirectory,
+                    env: process.env,
+                    stdio: ['pipe', 'pipe', 'pipe']
+                });
+                child.destroy = () => {
+                    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+                };
+                return child;
+            }
+        }
+    };
+};
+
 export const runWithPearV3 = async (
     args,
     {
-        loadPearRuntime = () => import('pear-runtime'),
+        loadPearRuntime = () => loadBareRuntime(),
         hostProcess = process
     } = {}
 ) => {
@@ -93,7 +125,7 @@ export const runWithPearV3 = async (
         PearRuntime = pearRuntimeModule.default ?? pearRuntimeModule;
     } catch (error) {
         throw new Error(
-            'Pear v3 requires the pear-runtime dependency. Run npm install before starting MSB.',
+            'MSB requires the bare-runtime dependency. Run npm install before starting MSB.',
             { cause: error }
         );
     }
