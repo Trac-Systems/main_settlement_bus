@@ -30,4 +30,9 @@ jobs:
       #  run: npm run test:unit:all
 
       - name: Publish to npm
-        run: npm publish --access public
+        run: |
+          # npm refuses a prerelease without a dist-tag; betas go to "beta", releases stay "latest".
+          case "$(node -p "require('./package.json').version")" in
+            *-*) npm publish --access public --tag beta ;;
+            *) npm publish --access public ;;
+          esac
