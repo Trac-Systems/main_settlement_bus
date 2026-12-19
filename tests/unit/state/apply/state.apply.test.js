@@ -38,4 +38,4 @@ async function runStateTests() {
     test.resume();
 }
 
-runStateTests();
+await runStateTests();
