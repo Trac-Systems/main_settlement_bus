@@ -1,7 +1,7 @@
 {
   "name": "trac-msb",
   "main": "msb.mjs",
-  "version": "0.3.0-beta.9",
+  "version": "0.3.0-beta.10",
   "pear": {
     "name": "trac-msb",
     "type": "terminal"
@@ -14,6 +14,7 @@
     "rpc/",
     "SECURITY.md",
     "scripts/check-hyperdht-bogon.cjs",
+    "scripts/core-coupler-fix/",
     "scripts/hypercore-stallfix/",
     "scripts/pear-runner.js",
     "src/"
@@ -35,14 +36,15 @@
     "test:unit:bare": "brittle-bare -t 60000 tests/unit/unit.test.js",
     "test:unit:pear": "BRITTLE='-t 60000' brittle-pear tests/unit/unit.test.js",
     "test:pear-runner": "node --test tests/runner/pear-runner.test.js",
-    "test:unit:all": "(npm run test:unit:prepare && npm run test:hyperdht-bogon && npm run test:unit:node && npm run test:unit:bare && npm run test:pear-runner) || exit 1",
+    "test:unit:all": "(npm run test:unit:prepare && npm run test:hyperdht-bogon && npm run test:core-coupler-fix && npm run test:unit:node && npm run test:unit:bare && npm run test:pear-runner) || exit 1",
     "test:unit:node:cov": "brittle-node -c -t 60000 tests/unit/unit.test.js",
     "test:integration:consensus:node": "brittle-node -t 180000 tests/integration/consensus/consensus.test.js",
     "test:integration:consensus:bare": "brittle-bare -t 180000 tests/integration/consensus/consensus.test.js",
     "test:integration:consensus": "npm run test:unit:prepare && npm run test:integration:consensus:node && npm run test:integration:consensus:bare",
-    "postinstall": "node scripts/check-hyperdht-bogon.cjs && node scripts/hypercore-stallfix/apply.mjs",
-    "test:unit:prepare": "node scripts/hypercore-stallfix/apply.mjs && node scripts/hypercore-stallfix/apply.mjs --check",
+    "postinstall": "node scripts/check-hyperdht-bogon.cjs && node scripts/hypercore-stallfix/apply.mjs && node scripts/core-coupler-fix/apply.mjs",
+    "test:unit:prepare": "node scripts/hypercore-stallfix/apply.mjs && node scripts/hypercore-stallfix/apply.mjs --check && node scripts/core-coupler-fix/apply.mjs && node scripts/core-coupler-fix/apply.mjs --check",
     "check:dependencies": "node scripts/check-hyperdht-bogon.cjs",
+    "test:core-coupler-fix": "node --expose-gc --test tests/core-coupler-fix.test.mjs",
     "test:hyperdht-bogon": "node --test tests/hyperdht-bogon-check.test.cjs && node tests/hyperdht-lan-repro.cjs"
   },
   "dependencies": {
