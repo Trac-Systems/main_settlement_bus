@@ -2,6 +2,7 @@ import b4a from 'b4a'
 import { isDefined } from '../utils/type.js'
 import _ from 'lodash'
 import { BOOTSTRAP_BYTE_LENGTH, CHANNEL_BYTE_LENGTH } from '../utils/constants.js'
+import { homeRouterFromEnv } from './homeRouterEnv.js'
 
 // Opt-in profile for nodes behind home routers with small connection tables. Off by default; when off every value below
 // is the existing default. On: no random-port NAT punching (it sends up to 1,750 probes or opens up to 256 sockets per
@@ -13,6 +14,7 @@ export class Config {
     #config
     #bootstrap
     #channel
+    #homeRouter
 
     constructor(options = {}, config = {}) {
         this.#validate(options, config)
@@ -24,6 +26,8 @@ export class Config {
         this.#channel = this.#normalizeChannel(
             isDefined(options.channel) ? options.channel : config.channel
         )
+        // An explicit option wins; otherwise TRAC_HOME_ROUTER in the environment (read once, here).
+        this.#homeRouter = typeof options.homeRouter === 'boolean' ? options.homeRouter : homeRouterFromEnv()
     }
 
     get addressLength() {
@@ -123,7 +127,7 @@ export class Config {
     }
 
     get homeRouter() {
-        return this.#isOverriden('homeRouter') && this.#options.homeRouter === true
+        return this.#homeRouter
     }
 
     // Undefined keeps Hyperswarm's and HyperDHT's own defaults.
