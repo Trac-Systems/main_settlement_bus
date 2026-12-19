@@ -2,11 +2,13 @@ import test from 'brittle';
 import b4a from 'b4a';
 import tracCryptoApi from 'trac-crypto-api';
 import { setupStateNetwork } from '../../../helpers/StateNetworkFactory.js';
-import { safeDecodeApplyOperation } from '../../../../src/codecs/apply/applyOperationCodec.js';
+import { config } from '../../../helpers/config.js';
+import { safeDecodeApplyOperation, safeEncodeApplyOperation } from '../../../../src/codecs/apply/applyOperationCodec.js';
 import { ChangeType, putChange } from '../../../../src/core/state/contracts/ApplyChanges.js';
 import { $TNK } from '../../../../src/core/state/utils/balance.js';
 import nodeEntryUtils from '../../../../src/core/state/utils/nodeEntry.js';
 import { Status } from '../../../../src/core/state/utils/transaction.js';
+import { createMessage } from '../../../../src/utils/buffer.js';
 import { CustomEventType, EntryType } from '../../../../src/utils/constants.js';
 import { buildAddAdminRequesterPayload } from './addAdmin/addAdminScenarioHelpers.js';
 import { initializeBalances, whitelistAddress } from './common/commonScenarioHelper.js';
@@ -125,6 +127,47 @@ test('An indexer change updates txv for subsequent operations in the same batch'
     t.absent(nodeEntryUtils.decode((await base.view.get(peer.wallet.address)).value).isIndexer);
     t.alike(await peer.base.view.core.treeHash(), await base.view.core.treeHash());
     t.alike(await peer.base.system.core.treeHash(), await base.system.core.treeHash());
+});
+
+test('REMOVE_INDEXER rejects an admin removing its own role with two active indexers', async t => {
+    const context = await setupIndexerPeers(t);
+    const { state, base, wallet } = context.adminBootstrap;
+    const peer = selectIndexerCandidatePeer(context);
+    await state.append(await buildAddIndexerPayload(context));
+    await context.sync();
+    t.is(base.system.indexers.length, 2, 'the last-indexer guard does not apply');
+
+    // The local builder excludes this target. The contract must enforce the same rule.
+    const op = safeDecodeApplyOperation(await buildRemoveIndexerPayload(context));
+    op.aco.ia = b4a.from(op.address);
+    const message = createMessage(config.networkId, op.aco.txv, op.aco.ia, op.aco.in, op.type);
+    op.aco.tx = await tracCryptoApi.hash.blake3(message);
+    op.aco.is = wallet.sign(op.aco.tx);
+    const value = safeEncodeApplyOperation(op);
+    const node = { value, from: { key: base.local.key } };
+    const readOnly = { get: key => base.view.get(key) };
+    const result = await state._handleApplyRemoveIndexerOperation(op, readOnly, base, node, readOnly);
+    t.is(result.status, Status.FAILURE);
+    t.is(result.reason, 'Admin cannot remove its own indexer role.');
+    t.is(result.changes.length, 0, 'no writes, membership changes or events are prepared');
+
+    const before = await base.view.core.treeHash();
+    const admin = (await base.view.get(wallet.address)).value;
+    const writers = (await base.view.get(EntryType.WRITERS_LENGTH)).value;
+    const events = [];
+    state.on(CustomEventType.IS_NON_INDEXER, key => events.push(key));
+    await state.append(value);
+    await context.sync();
+
+    for (const replica of [base, peer.base]) {
+        t.is(replica.system.indexers.length, 2);
+        t.ok((await replica.system.get(base.local.key)).isIndexer, 'admin remains an Autobase indexer');
+        t.alike((await replica.view.get(wallet.address)).value, admin, 'admin role and balance are unchanged');
+        t.alike((await replica.view.get(EntryType.WRITERS_LENGTH)).value, writers);
+        t.is(await replica.view.get(op.aco.tx.toString('hex')), null, 'no transaction receipt');
+        t.alike(await replica.view.core.treeHash(), before);
+    }
+    t.alike(events, []);
 });
 
 test('REMOVE_INDEXER rejects the last active indexer before any membership changes', async t => {

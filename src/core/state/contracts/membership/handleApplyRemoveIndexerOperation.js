@@ -66,6 +66,11 @@ export const handleApplyRemoveIndexerOperation = baseState => class extends base
             return this._failApply("System admin and node public keys do not match.");
         }
 
+        // The admin fee update would overwrite the role change on the same account.
+        if (b4a.equals(toRemoveAddressPublicKey, adminPublicKey)) {
+            return this._failApply("Admin cannot remove its own indexer role.");
+        }
+
         // verify requester signature
         const message = createMessage(
             this._config.networkId,
