@@ -136,10 +136,10 @@ test('args: reads Pear v3 worker arguments from Bare.argv', t => {
 test('args: --home-router turns home router mode on for this node', async t => {
     const saved = runtimeProcess.env.TRAC_HOME_ROUTER;
     t.teardown(() => {
-        if (saved === undefined) delete runtimeProcess.env.TRAC_HOME_ROUTER;
+        if (saved === undefined) Reflect.deleteProperty(runtimeProcess.env, 'TRAC_HOME_ROUTER');
         else runtimeProcess.env.TRAC_HOME_ROUTER = saved;
     });
-    delete runtimeProcess.env.TRAC_HOME_ROUTER;
+    Reflect.deleteProperty(runtimeProcess.env, 'TRAC_HOME_ROUTER');
     await withArgs(['--stores-directory', 'home-stores', '--home-router'], async () => {
         const config = resolveConfig();
         t.is(config.homeRouter, true);
