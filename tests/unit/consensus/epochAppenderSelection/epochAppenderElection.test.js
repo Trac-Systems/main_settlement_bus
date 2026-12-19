@@ -186,18 +186,21 @@ test('duplicate and stale votes cannot satisfy a new five-member election', asyn
     t.is(f.nodes[0].activeReservation.phase, 'HELD');
 });
 
-test('authorization checks its deadline again after a slow durable marker write', async t => {
+test('authorization checks its deadline after a slow marker write and the first refresh releases the reservation', async t => {
     const timer = sinon.useFakeTimers();
     const gate = Promise.withResolvers();
     const started = Promise.withResolvers();
+    let stored;
     const node = new EpochAppenderSelector(key(1), {
-        load: async () => null,
+        load: async () => stored,
         save: async state => {
+            stored = state;
             if (state.active?.phase === 'PUBLISHING') {
                 started.resolve();
                 await gate.promise;
             }
         },
+        readOutcome: async () => ({ status: EpochAppendOutcome.UNKNOWN }),
     }, undefined, 1000);
     t.teardown(async () => { gate.resolve(); await node.close(); timer.restore(); });
     const request = await node.createSelectionRequest(context(1), b4a.from('proof'));
@@ -206,6 +209,16 @@ test('authorization checks its deadline again after a slow durable marker write'
     await timer.tickAsync(1001);
     gate.resolve();
     t.is((await publication).code, EpochAppenderSelectionErrorCode.ELECTION_SUPERSEDED);
+    t.is(stored.active.phase, 'PUBLISHING', 'the marker was saved before authorization failed');
+    t.is(await node.cancel(request.requestId), false, 'ordinary cancellation preserves a publication');
+    const blocked = await node.createSelectionRequest(context(1), b4a.from('retry')).catch(error => error);
+    t.is(blocked.code, EpochAppenderSelectionErrorCode.PUBLICATION_UNRESOLVED);
+
+    // The deadline already passed during the save. No further clock advance is needed.
+    t.alike(await node.refreshAppendOutcome(), { status: EpochAppendOutcome.SELECTION_EXPIRED });
+    t.absent(stored.active, 'the release is persisted');
+    const retry = await node.createSelectionRequest(context(1), b4a.from('retry'));
+    t.is(retry.logicalCounter, request.logicalCounter + 1n);
 });
 
 for (const count of [3, 4, 5, 6, 7]) {
