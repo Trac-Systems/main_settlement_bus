@@ -47,9 +47,29 @@ test('readAddressesFromWhitelistFile - valid file', async (t) => {
     t.ok(addresses.includes(ADDR2));
 });
 
+test('whitelist migration keeps confirmed addresses when a file number is reused', async t => {
+    const dir = `./dummy_whitelist_migration_${Date.now()}`;
+    await fs.promises.mkdir(dir);
+    t.teardown(() => fs.promises.rm(dir, { recursive: true, force: true }));
+    await fileUtils.createWhitelistEntryFile([], 1, dir);
+    await fileUtils.appendWhitelistAddress(ADDR1, 1, dir);
+    try {
+        await fileUtils.createWhitelistEntryFile([], 1, dir);
+    } catch (error) {
+        t.is(error.code, 'EEXIST');
+    }
+    await fileUtils.appendWhitelistAddress(ADDR2, 1, dir);
+    t.alike(await fileUtils.readAddressesFromWhitelistFile(`${dir}/migrated1.csv`), [ADDR1, ADDR2]);
+    t.alike(await fileUtils.getRecordedWhitelistAddresses([ADDR2, 'missing'], dir), new Set([ADDR2]));
+});
+
 test('readAddressesFromWhitelistFile - duplicate address', async (t) => {
     await t.exception(() => fileUtils.readAddressesFromWhitelistFile(DUMMY_PATH_DUP),
         errorMessageIncludes(`Duplicate addresses found in whitelist file: ${ADDR1}`));
+    const duplicates = [];
+    const unique = await fileUtils.readAddressesFromWhitelistFile(DUMMY_PATH_DUP, address => duplicates.push(address));
+    t.alike(unique, [ADDR1]);
+    t.alike(duplicates, [ADDR1]);
 });
 
 test('readAddressesFromWhitelistFile - blank lines and whitespace', async (t) => {

@@ -5,44 +5,38 @@ import { createMessage, isBufferValid, isZeroBuffer, ZERO_WK } from '../../../..
 import addressUtils from '../../utils/address.js';
 import nodeEntryUtils, { NODE_ENTRY_SIZE } from '../../utils/nodeEntry.js';
 import nodeRoleUtils from '../../utils/roles.js';
-import { Status } from '../../utils/transaction.js';
 import { toBalance } from '../../utils/balance.js';
 import * as escrowEntryUtils from '../../utils/escrowEntry.js';
+import { putChange } from '../ApplyChanges.js';
 
 export const handleApplyHtlcClaimOperation = baseState => class extends baseState {
 
+    /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
     async _handleApplyHtlcClaimOperation(op, view, base, node, batch) {
         if (!this._stateValidationSchema.validateHtlcClaimOperation(op)) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Contract schema validation failed.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Contract schema validation failed.");
         }
         if (!Object.hasOwn(op.hco, "vs") || !Object.hasOwn(op.hco, "va") || !Object.hasOwn(op.hco, "vn")) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Operation is not complete.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Operation is not complete.");
         }
         if (b4a.equals(op.address, op.hco.va)) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Validator cannot sign its own transaction.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Validator cannot sign its own transaction.");
         }
         if (b4a.equals(op.hco.in, op.hco.vn)) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Nonces should not be the same.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Nonces should not be the same.");
         }
         if (b4a.equals(op.hco.is, op.hco.vs)) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Signatures should not be the same.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Signatures should not be the same.");
         }
 
         const submitterAddress = addressUtils.bufferToAddress(op.address, this._config.addressPrefix);
         if (submitterAddress === null) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Submitter address is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Submitter address is invalid.");
         }
 
         const submitterPublicKey = tracCryptoApi.address.decodeSafe(submitterAddress);
         if (!isBufferValid(submitterPublicKey, PUBLIC_KEY_LENGTH) || isZeroBuffer(submitterPublicKey)) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Submitter public key is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Submitter public key is invalid.");
         }
 
         const message = createMessage(
@@ -54,33 +48,27 @@ export const handleApplyHtlcClaimOperation = baseState => class extends baseStat
             OperationType.HTLC_CLAIM
         );
         if (message.length === 0) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Invalid claim message.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Invalid claim message.");
         }
 
         const txHash = await tracCryptoApi.hash.blake3Safe(message);
         if (!isBufferValid(txHash, HASH_BYTE_LENGTH)) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Failed to hash claim message.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Failed to hash claim message.");
         }
         if (!b4a.equals(txHash, op.hco.tx)) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Claim transaction hash is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Claim transaction hash is invalid.");
         }
         if (!tracCryptoApi.signature.verify(op.hco.is, txHash, submitterPublicKey)) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Claim submitter signature is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Claim submitter signature is invalid.");
         }
 
         const validatorAddress = addressUtils.bufferToAddress(op.hco.va, this._config.addressPrefix);
         if (validatorAddress === null) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Validator address is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Validator address is invalid.");
         }
         const validatorPublicKey = tracCryptoApi.address.decodeSafe(validatorAddress);
         if (!isBufferValid(validatorPublicKey, PUBLIC_KEY_LENGTH) || isZeroBuffer(validatorPublicKey)) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Validator public key is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Validator public key is invalid.");
         }
         const validatorMessage = createMessage(
             this._config.networkId,
@@ -89,66 +77,54 @@ export const handleApplyHtlcClaimOperation = baseState => class extends baseStat
             OperationType.HTLC_CLAIM
         );
         if (validatorMessage.length === 0) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Invalid validator message.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Invalid validator message.");
         }
         const validatorHash = await tracCryptoApi.hash.blake3Safe(validatorMessage);
         if (!isBufferValid(validatorHash, HASH_BYTE_LENGTH)) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Failed to hash validator message.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Failed to hash validator message.");
         }
         if (!tracCryptoApi.signature.verify(op.hco.vs, validatorHash, validatorPublicKey)) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Validator signature is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Validator signature is invalid.");
         }
         const validatorEntry = await this._getEntryApply(validatorAddress, batch);
         if (!await this._isValidatorValidApply(validatorEntry, node, op)) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Validator consistency check failed.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Validator consistency check failed.");
         }
 
         const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
         if (indexersSequenceState === null || !b4a.equals(op.hco.txv, indexersSequenceState)) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Transaction was not executed.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Transaction was not executed.");
         }
 
         const claimTxHashHex = b4a.toString(op.hco.tx, 'hex');
         if (await this._getEntryApply(claimTxHashHex, batch) !== null) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Operation has already been applied.", node.from.key);
-            return Status.IGNORE;
+            return this._ignoreApply("Operation has already been applied.");
         }
 
         const escrowKey = EntryType.HTLC_ESCROW + b4a.toString(op.hco.li, 'hex');
         const escrowBuffer = await this._getEntryApply(escrowKey, batch);
         if (escrowBuffer === null) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "HTLC escrow does not exist.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("HTLC escrow does not exist.");
         }
         const escrow = escrowEntryUtils.decode(escrowBuffer, this._config.addressPrefix);
         if (!escrow || !b4a.equals(escrow.lockId, op.hco.li)) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "HTLC escrow is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("HTLC escrow is invalid.");
         }
         if (escrow.status !== escrowEntryUtils.Status.PENDING) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "HTLC escrow is already settled.", node.from.key);
-            return Status.IGNORE;
+            return this._ignoreApply("HTLC escrow is already settled.");
         }
 
         const currentEpoch = await this._getEntryApply(EntryType.EPOCH_CURRENT, batch);
         if (!isBufferValid(currentEpoch, EPOCH_BYTE_LENGTH)) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Current epoch is not initialized or is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Current epoch is not initialized or is invalid.");
         }
         if (b4a.compare(currentEpoch, escrow.refundEpoch) >= 0) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "Claim window has expired.", node.from.key);
-            return Status.IGNORE;
+            return this._ignoreApply("Claim window has expired.");
         }
 
         const settlement = escrowEntryUtils.makeClaim(escrowBuffer, op.hco.pi, currentEpoch, this._config.addressPrefix);
         if (settlement === null) {
-            this._safeLogApply(OperationType.HTLC_CLAIM, "HTLC preimage or escrow transition is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("HTLC preimage or escrow transition is invalid.");
         }
 
         const payouts = [
@@ -160,18 +136,16 @@ export const handleApplyHtlcClaimOperation = baseState => class extends baseStat
             if (addressBytes === null) continue;
             const address = addressUtils.bufferToAddress(addressBytes, this._config.addressPrefix);
             if (address === null || amount === null) {
-                this._safeLogApply(OperationType.HTLC_CLAIM, "Settlement recipient or amount is invalid.", node.from.key);
-                return Status.FAILURE;
+                return this._failApply("Settlement recipient or amount is invalid.");
             }
             const total = credits.has(address) ? credits.get(address).add(amount) : amount;
             if (total === null) {
-                this._safeLogApply(OperationType.HTLC_CLAIM, "Settlement amount overflow.", node.from.key);
-                return Status.FAILURE;
+                return this._failApply("Settlement amount overflow.");
             }
             credits.set(address, total);
         }
 
-        const updatedRecipients = new Map();
+        const changes = [];
         for (const [address, amount] of credits) {
             const entryBuffer = await this._getEntryApply(address, batch);
             let updatedEntry;
@@ -180,35 +154,26 @@ export const handleApplyHtlcClaimOperation = baseState => class extends baseStat
             } else {
                 const entry = nodeEntryUtils.decode(entryBuffer);
                 if (entry === null) {
-                    this._safeLogApply(OperationType.HTLC_CLAIM, "Settlement recipient account is invalid.", node.from.key);
-                    return Status.FAILURE;
+                    return this._failApply("Settlement recipient account is invalid.");
                 }
                 const balance = toBalance(entry.balance);
                 if (balance === null) {
-                    this._safeLogApply(OperationType.HTLC_CLAIM, "Settlement recipient balance is invalid.", node.from.key);
-                    return Status.FAILURE;
+                    return this._failApply("Settlement recipient balance is invalid.");
                 }
                 const updatedBalance = balance.add(amount);
                 if (updatedBalance === null) {
-                    this._safeLogApply(OperationType.HTLC_CLAIM, "Settlement recipient balance overflow.", node.from.key);
-                    return Status.FAILURE;
+                    return this._failApply("Settlement recipient balance overflow.");
                 }
                 updatedEntry = updatedBalance.update(entryBuffer);
             }
             if (!isBufferValid(updatedEntry, NODE_ENTRY_SIZE)) {
-                this._safeLogApply(OperationType.HTLC_CLAIM, "Failed to credit settlement recipient.", node.from.key);
-                return Status.FAILURE;
+                return this._failApply("Failed to credit settlement recipient.");
             }
-            updatedRecipients.set(address, updatedEntry);
+            changes.push(putChange(address, updatedEntry));
         }
 
-        for (const [address, entry] of updatedRecipients) await batch.put(address, entry);
-        await batch.put(escrowKey, settlement.claimedEscrowEntry);
-        await batch.put(claimTxHashHex, node.value);
-
-        if (this._config.enableTxApplyLogs) {
-            console.info(`HTLC claim operation: ${claimTxHashHex} has been appended.`);
-        }
-        return Status.SUCCESS;
+        changes.push(putChange(escrowKey, settlement.claimedEscrowEntry));
+        changes.push(putChange(claimTxHashHex, node.value));
+        return this._successApply(changes, `HTLC claim operation: ${claimTxHashHex} has been appended.`);
     }
 };

@@ -11,11 +11,12 @@ const MIGRATED_FILE_REGEX = /^migrated(\d+)\.csv$/;
  * ATTENTION: The addresses are not checked for validity in this function.
  *
  * @param {string} [filepath=WHITELIST_FILEPATH] - The path to the file to read. Defaults to the whitelist file path from constants.
+ * @param {(address: string) => void} [onDuplicate] Report each repeated address and keep its first occurrence.
  * @returns {Promise<string[]>} Resolves with an array of strings (one per valid line).
  * @throws {Error} If the file does not exist or cannot be read.
  */
 // TODO: We should generalize this function in the future, so we can improve the reusability of the code.
-export async function readAddressesFromWhitelistFile(filepath = WHITELIST_FILEPATH) {
+export async function readAddressesFromWhitelistFile(filepath = WHITELIST_FILEPATH, onDuplicate) {
     try {
         if (!filepath.toLowerCase().endsWith('.csv')) {
             throw new Error(`Invalid file format: ${filepath}. Balance migration file must be a CSV file.`);
@@ -43,11 +44,11 @@ export async function readAddressesFromWhitelistFile(filepath = WHITELIST_FILEPA
             }
         }
 
-        if (duplicates.size > 0) {
+        if (duplicates.size > 0 && !onDuplicate) {
             throw new Error(`Duplicate addresses found in whitelist file: ${Array.from(duplicates).join(', ')}. Each address must be unique.`);
         }
-
-        return addresses;
+        for (const address of duplicates) onDuplicate(address);
+        return Array.from(seen);
     } catch (err) {
         if (err.code === 'ENOENT') {
             throw new Error(`Whitelist file not found: ${filepath}`);
@@ -118,8 +119,9 @@ export async function getAllMigrationFiles(migrationDirectory = BALANCE_MIGRATED
         const files = await fs.promises.readdir(migrationDirectory);
         return files.filter(file => file.match(MIGRATED_FILE_REGEX))
             .map(file => path.join(migrationDirectory, file));
-    } catch {
-        return [];
+    } catch (error) {
+        if (error.code === 'ENOENT') return [];
+        throw error;
     }
 }
 
@@ -163,9 +165,12 @@ export async function validateBalanceMigrationData(addresses) {
     }
 }
 
-export async function validateWhitelistMigrationData(addresses) {
-    const migrationFiles = await getAllMigrationFiles(WHITELIST_MIGRATION_DIR);
+// Older journals recorded local appends, including transactions later rejected.
+// Use them only to avoid duplicate rows. Eligibility comes from the ledger.
+export async function getRecordedWhitelistAddresses(addresses, migrationDir = WHITELIST_MIGRATION_DIR) {
+    const migrationFiles = await getAllMigrationFiles(migrationDir);
     const addressSet = new Set(addresses);
+    const recorded = new Set();
 
     for (const filePath of migrationFiles) {
         const content = await fs.promises.readFile(filePath, 'utf8');
@@ -175,11 +180,10 @@ export async function validateWhitelistMigrationData(addresses) {
             const trimmedLine = line.trim();
             if (!trimmedLine) continue;
 
-            if (addressSet.has(trimmedLine)) {
-                throw new Error(`Address '${trimmedLine}' has already been migrated in file: ${filePath}`);
-            }
+            if (addressSet.has(trimmedLine)) recorded.add(trimmedLine);
         }
     }
+    return recorded;
 }
 
 export async function getNextMigrationNumber(migrationDirectory = BALANCE_MIGRATED_DIR) {
@@ -206,11 +210,16 @@ export async function createMigrationEntryFile(addressBalancePair, migrationNumb
 
 export async function createWhitelistEntryFile(addresses, migrationNumber, migrationDir = WHITELIST_MIGRATION_DIR) {
     const filename = path.join(migrationDir, `migrated${migrationNumber}.csv`);
-    const content = addresses
-        .join('\n');
+    const content = addresses.map(address => `${address}\n`).join('');
 
     await fs.promises.mkdir(migrationDir, { recursive: true });
-    await fs.promises.writeFile(filename, content);
+    // Bare may ignore exclusive creation. Use append mode so an existing journal survives.
+    await fs.promises.appendFile(filename, content, { flag: 'ax' });
+}
+
+export async function appendWhitelistAddress(address, migrationNumber, migrationDir = WHITELIST_MIGRATION_DIR) {
+    const filename = path.join(migrationDir, `migrated${migrationNumber}.csv`);
+    await fs.promises.appendFile(filename, `${address}\n`);
 }
 
 export default {
@@ -220,8 +229,9 @@ export default {
     getAllMigrationFiles,
     ensureKeyPathDir,
     validateBalanceMigrationData,
-    validateWhitelistMigrationData,
+    getRecordedWhitelistAddresses,
     getNextMigrationNumber,
     createMigrationEntryFile,
     createWhitelistEntryFile,
+    appendWhitelistAddress,
 }

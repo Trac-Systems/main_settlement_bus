@@ -12,6 +12,7 @@ import {
     WHITELIST_SLEEP_INTERVAL,
     BOOTSTRAP_HEXSTRING_LENGTH,
     BALANCE_MIGRATION_SLEEP_INTERVAL,
+    WHITELIST_FILEPATH,
     WHITELIST_MIGRATION_DIR,
     OperationType,
     EntryType,
@@ -48,6 +49,8 @@ import { uint8ToBuffer, uint16ToBuffer, uint32ToBuffer } from "./utils/buffer.js
 import { ReplicationStallGuard } from "./core/network/services/ReplicationStallGuard.js";
 import { hypercoreStallfixLine, hypercoreStallfixStatus } from "./utils/hypercoreStallfix.js";
 
+const WHITELIST_CONFIRMATION_ATTEMPTS = 5;
+
 export class MainSettlementBus extends ReadyResource {
     #store;
     #wallet;
@@ -55,6 +58,7 @@ export class MainSettlementBus extends ReadyResource {
     #state;
     #config
     #replicationGuard = null;
+    #whitelistRunning = false;
 
     /**
      * @param {import("./config/config.js").Config} config
@@ -597,55 +601,89 @@ export class MainSettlementBus extends ReadyResource {
             throw new Error('Cannot perform whitelisting - you are not the admin!.');
         }
 
-        const messages = new Map();
-        const addresses = await fileUtils.readAddressesFromWhitelistFile();
+        if (this.#whitelistRunning) throw new Error('Whitelist migration is already running.');
+        this.#whitelistRunning = true;
+        try {
+            await this.#migrateWhitelist(adminEntry);
+        } finally {
+            this.#whitelistRunning = false;
+        }
+    }
+
+    async #migrateWhitelist(adminEntry) {
+        const addresses = await fileUtils.readAddressesFromWhitelistFile(WHITELIST_FILEPATH, address =>
+            console.warn(`Skipping duplicate whitelist address ${address}.`)
+        );
+        const recorded = await fileUtils.getRecordedWhitelistAddresses(addresses);
+        const pending = new Map();
+        let migrationNumber;
 
         for (const address of addresses) {
-            await migrationUtils.validateAddressFromIncomingFile(this.#state, this.#config, address, adminEntry);
-        }
-        await fileUtils.validateWhitelistMigrationData(addresses, WHITELIST_MIGRATION_DIR);
-        const migrationNumber = await fileUtils.getNextMigrationNumber(WHITELIST_MIGRATION_DIR);
-        await fileUtils.createWhitelistEntryFile(addresses, migrationNumber, WHITELIST_MIGRATION_DIR);
+            try {
+                if (!isAddressValid(address, this.#config.addressPrefix)) throw new ValidationError('Invalid address format.');
+                const previous = await migrationUtils.getPendingWhitelist(this.#state.base, address);
+                if (previous) {
+                    const status = await this.#checkWhitelistReceipt(address, previous, recorded);
+                    if (status === 'pending') pending.set(address, previous);
+                    if (status !== 'rejected') continue;
+                }
+                if (await this.#state.isAddressWhitelisted(address)) {
+                    console.info(`Skipping ${address}, already whitelisted.`);
+                    continue;
+                }
+                await migrationUtils.validateAddressFromIncomingFile(this.#state, this.#config, address, adminEntry);
+                if (migrationNumber === undefined) {
+                    migrationNumber = await fileUtils.getNextMigrationNumber(WHITELIST_MIGRATION_DIR);
+                    await fileUtils.createWhitelistEntryFile([], migrationNumber, WHITELIST_MIGRATION_DIR);
+                }
 
-        for (const addressToWhitelist of addresses) {
-            const txValidity = await this.#state.getIndexerSequenceState();
-            const appendWhitelistMessage = await applyStateMessageFactory(this.#wallet, this.#config)
-                .buildCompleteAppendWhitelistMessage(
-                    this.#wallet.address,
-                    addressToWhitelist,
-                    txValidity,
-                )
-            const encodedPayload = safeEncodeApplyOperation(appendWhitelistMessage)
-            messages.set(addressToWhitelist, encodedPayload);
-        }
-
-        if (!messages || messages.size === 0) {
-            throw new Error("No whitelisted messages to process.");
-        }
-
-        const totalElements = messages.size;
-        let processedCount = 0;
-
-        for (const [address, encodedPayload] of messages) {
-            processedCount++;
-            const isWhitelisted = await this.#state.isAddressWhitelisted(address);
-            if (isWhitelisted) {
-                console.error(`Public key ${address} is already whitelisted.`);
-                console.log(
-                    `Whitelist message skipped (${processedCount}/${totalElements})`
+                const txv = await this.#state.getIndexerSequenceState();
+                const message = await applyStateMessageFactory(this.#wallet, this.#config)
+                    .buildCompleteAppendWhitelistMessage(this.#wallet.address, address, txv);
+                const receipt = {
+                    txHash: message.aco.tx.toString('hex'),
+                    writerKey: this.#state.writingKey.toString('hex'),
+                    migrationNumber
+                };
+                receipt.writerLength = await this.#state.appendWhitelist(safeEncodeApplyOperation(message), from =>
+                    migrationUtils.setPendingWhitelist(this.#state.base, address, { ...receipt, from })
                 );
-                continue;
+                await sleep(WHITELIST_SLEEP_INTERVAL);
+                if (await this.#checkWhitelistReceipt(address, receipt, recorded) === 'pending') {
+                    pending.set(address, receipt);
+                }
+            } catch (error) {
+                if (!(error instanceof ValidationError)) throw error;
+                console.error(`Whitelist rejected for ${address}. ${error.message}`);
             }
-
-            await this.#state.append(encodedPayload);
-            // timesleep and validate if it becomes whitelisted
-            // if node is not active we should not wait to long...
-
-            await sleep(WHITELIST_SLEEP_INTERVAL);
-            console.log(
-                `Whitelist message processed (${processedCount}/${totalElements})`
-            );
         }
+
+        // Share the final wait across all rows. A timeout cannot prove rejection.
+        for (let attempt = 0; pending.size && attempt < WHITELIST_CONFIRMATION_ATTEMPTS; attempt++) {
+            await sleep(WHITELIST_SLEEP_INTERVAL);
+            for (const [address, receipt] of pending) {
+                if (await this.#checkWhitelistReceipt(address, receipt, recorded) !== 'pending') pending.delete(address);
+            }
+        }
+        for (const [address, receipt] of pending) {
+            console.warn(`Whitelist pending for ${address} (${receipt.txHash}). Run /add_whitelist again to check confirmation.`);
+        }
+    }
+
+    async #checkWhitelistReceipt(address, receipt, recorded) {
+        const status = await this.#state.getWhitelistOutcome(receipt);
+        if (status !== 'confirmed' && status !== 'rejected') return 'pending';
+        if (status === 'confirmed') {
+            if (!recorded.has(address)) {
+                await fileUtils.appendWhitelistAddress(address, receipt.migrationNumber, WHITELIST_MIGRATION_DIR);
+                recorded.add(address);
+            }
+            console.info(`Whitelist confirmed for ${address} (${receipt.txHash}).`);
+        } else {
+            console.error(`Whitelist rejected for ${address}. Signed writer entry has no transaction receipt (${receipt.txHash}).`);
+        }
+        await migrationUtils.setPendingWhitelist(this.#state.base, address, null);
+        return status;
     }
 
     async requestWriterRole(toAdd) {

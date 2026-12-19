@@ -5,43 +5,37 @@ import { createMessage, isBufferValid, isZeroBuffer, ZERO_WK } from '../../../..
 import addressUtils from '../../utils/address.js';
 import nodeEntryUtils, { NODE_ENTRY_SIZE } from '../../utils/nodeEntry.js';
 import nodeRoleUtils from '../../utils/roles.js';
-import { Status } from '../../utils/transaction.js';
 import { toBalance } from '../../utils/balance.js';
 import * as escrowEntryUtils from '../../utils/escrowEntry.js';
+import { putChange } from '../ApplyChanges.js';
 
 export const handleApplyHtlcRefundOperation = baseState => class extends baseState {
 
+    /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
     async _handleApplyHtlcRefundOperation(op, view, base, node, batch) {
         if (!this._stateValidationSchema.validateHtlcRefundOperation(op)) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Contract schema validation failed.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Contract schema validation failed.");
         }
         if (!Object.hasOwn(op.hro, "vs") || !Object.hasOwn(op.hro, "va") || !Object.hasOwn(op.hro, "vn")) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Operation is not complete.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Operation is not complete.");
         }
         if (b4a.equals(op.address, op.hro.va)) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Validator cannot sign its own transaction.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Validator cannot sign its own transaction.");
         }
         if (b4a.equals(op.hro.in, op.hro.vn)) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Nonces should not be the same.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Nonces should not be the same.");
         }
         if (b4a.equals(op.hro.is, op.hro.vs)) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Signatures should not be the same.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Signatures should not be the same.");
         }
 
         const submitterAddress = addressUtils.bufferToAddress(op.address, this._config.addressPrefix);
         if (submitterAddress === null) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Submitter address is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Submitter address is invalid.");
         }
         const submitterPublicKey = tracCryptoApi.address.decodeSafe(submitterAddress);
         if (!isBufferValid(submitterPublicKey, PUBLIC_KEY_LENGTH) || isZeroBuffer(submitterPublicKey)) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Submitter public key is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Submitter public key is invalid.");
         }
 
         const message = createMessage(
@@ -52,32 +46,26 @@ export const handleApplyHtlcRefundOperation = baseState => class extends baseSta
             OperationType.HTLC_REFUND
         );
         if (message.length === 0) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Invalid refund message.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Invalid refund message.");
         }
         const txHash = await tracCryptoApi.hash.blake3Safe(message);
         if (!isBufferValid(txHash, HASH_BYTE_LENGTH)) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Failed to hash refund message.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Failed to hash refund message.");
         }
         if (!b4a.equals(txHash, op.hro.tx)) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Refund transaction hash is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Refund transaction hash is invalid.");
         }
         if (!tracCryptoApi.signature.verify(op.hro.is, txHash, submitterPublicKey)) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Refund submitter signature is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Refund submitter signature is invalid.");
         }
 
         const validatorAddress = addressUtils.bufferToAddress(op.hro.va, this._config.addressPrefix);
         if (validatorAddress === null) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Validator address is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Validator address is invalid.");
         }
         const validatorPublicKey = tracCryptoApi.address.decodeSafe(validatorAddress);
         if (!isBufferValid(validatorPublicKey, PUBLIC_KEY_LENGTH) || isZeroBuffer(validatorPublicKey)) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Validator public key is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Validator public key is invalid.");
         }
         const validatorMessage = createMessage(
             this._config.networkId,
@@ -86,73 +74,60 @@ export const handleApplyHtlcRefundOperation = baseState => class extends baseSta
             OperationType.HTLC_REFUND
         );
         if (validatorMessage.length === 0) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Invalid validator message.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Invalid validator message.");
         }
         const validatorHash = await tracCryptoApi.hash.blake3Safe(validatorMessage);
         if (!isBufferValid(validatorHash, HASH_BYTE_LENGTH)) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Failed to hash validator message.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Failed to hash validator message.");
         }
         if (!tracCryptoApi.signature.verify(op.hro.vs, validatorHash, validatorPublicKey)) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Validator signature is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Validator signature is invalid.");
         }
         const validatorEntry = await this._getEntryApply(validatorAddress, batch);
         if (!await this._isValidatorValidApply(validatorEntry, node, op)) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Validator consistency check failed.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Validator consistency check failed.");
         }
 
         const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
         if (indexersSequenceState === null || !b4a.equals(op.hro.txv, indexersSequenceState)) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Transaction was not executed.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Transaction was not executed.");
         }
 
         const refundTxHashHex = b4a.toString(op.hro.tx, 'hex');
         if (await this._getEntryApply(refundTxHashHex, batch) !== null) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Operation has already been applied.", node.from.key);
-            return Status.IGNORE;
+            return this._ignoreApply("Operation has already been applied.");
         }
 
         const escrowKey = EntryType.HTLC_ESCROW + b4a.toString(op.hro.li, 'hex');
         const escrowBuffer = await this._getEntryApply(escrowKey, batch);
         if (escrowBuffer === null) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "HTLC escrow does not exist.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("HTLC escrow does not exist.");
         }
         const escrow = escrowEntryUtils.decode(escrowBuffer, this._config.addressPrefix);
         if (!escrow || !b4a.equals(escrow.lockId, op.hro.li)) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "HTLC escrow is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("HTLC escrow is invalid.");
         }
         if (escrow.status !== escrowEntryUtils.Status.PENDING) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "HTLC escrow is already settled.", node.from.key);
-            return Status.IGNORE;
+            return this._ignoreApply("HTLC escrow is already settled.");
         }
 
         const currentEpoch = await this._getEntryApply(EntryType.EPOCH_CURRENT, batch);
         if (!isBufferValid(currentEpoch, EPOCH_BYTE_LENGTH)) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Current epoch is not initialized or is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Current epoch is not initialized or is invalid.");
         }
 
         if (b4a.compare(currentEpoch, escrow.refundEpoch) < 0) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Refund epoch has not been reached.", node.from.key);
-            return Status.IGNORE;
+            return this._ignoreApply("Refund epoch has not been reached.");
         }
 
         const settlement = escrowEntryUtils.makeRefund(escrowBuffer, currentEpoch, this._config.addressPrefix);
         if (settlement === null) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "HTLC refund transition is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("HTLC refund transition is invalid.");
         }
 
         const recipientAddress = addressUtils.bufferToAddress(settlement.address, this._config.addressPrefix);
         if (recipientAddress === null || settlement.amount === null) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Refund recipient or amount is invalid.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Refund recipient or amount is invalid.");
         }
 
         const recipientEntryBuffer = await this._getEntryApply(recipientAddress, batch);
@@ -162,33 +137,27 @@ export const handleApplyHtlcRefundOperation = baseState => class extends baseSta
         } else {
             const recipientEntry = nodeEntryUtils.decode(recipientEntryBuffer);
             if (recipientEntry === null) {
-                this._safeLogApply(OperationType.HTLC_REFUND, "Refund recipient account is invalid.", node.from.key);
-                return Status.FAILURE;
+                return this._failApply("Refund recipient account is invalid.");
             }
             const recipientBalance = toBalance(recipientEntry.balance);
             if (recipientBalance === null) {
-                this._safeLogApply(OperationType.HTLC_REFUND, "Refund recipient balance is invalid.", node.from.key);
-                return Status.FAILURE;
+                return this._failApply("Refund recipient balance is invalid.");
             }
             const updatedBalance = recipientBalance.add(settlement.amount);
             if (updatedBalance === null) {
-                this._safeLogApply(OperationType.HTLC_REFUND, "Refund recipient balance overflow.", node.from.key);
-                return Status.FAILURE;
+                return this._failApply("Refund recipient balance overflow.");
             }
             updatedRecipientEntry = updatedBalance.update(recipientEntryBuffer);
         }
         if (!isBufferValid(updatedRecipientEntry, NODE_ENTRY_SIZE)) {
-            this._safeLogApply(OperationType.HTLC_REFUND, "Failed to credit refund recipient.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Failed to credit refund recipient.");
         }
 
-        await batch.put(recipientAddress, updatedRecipientEntry);
-        await batch.put(escrowKey, settlement.refundedEscrowEntry);
-        await batch.put(refundTxHashHex, node.value);
-
-        if (this._config.enableTxApplyLogs) {
-            console.info(`HTLC refund operation: ${refundTxHashHex} has been appended.`);
-        }
-        return Status.SUCCESS;
+        const changes = [
+            putChange(recipientAddress, updatedRecipientEntry),
+            putChange(escrowKey, settlement.refundedEscrowEntry),
+            putChange(refundTxHashHex, node.value)
+        ];
+        return this._successApply(changes, `HTLC refund operation: ${refundTxHashHex} has been appended.`);
     }
 };

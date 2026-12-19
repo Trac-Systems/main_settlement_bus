@@ -31,7 +31,14 @@ import { handleApplyHtlcLockOperation } from './contracts/htlc/handleApplyHtlcLo
 import { handleApplyHtlcClaimOperation } from './contracts/htlc/handleApplyHtlcClaimOperation.js';
 import { handleApplyHtlcRefundOperation } from './contracts/htlc/handleApplyHtlcRefundOperation.js';
 
-// TODO: _addWriter, _removeWriter, _transfer, _transferFeeTxOperation need to receive actor node entries as buffers.
+/**
+ * Only the composed State exposes both sets of methods.
+ * @typedef {ReturnType<typeof stateApi>['prototype']} StateApiMethods
+ * @typedef {ReturnType<typeof applyDispatcher>['prototype']} StateApplyMethods
+ */
+
+// TODO: _transfer and _transferFeeTxOperation need to receive actor node entries as buffers.
+/** @type {new (...args: any[]) => StateApiMethods & StateApplyMethods} */
 const StateBase = [
     stateApi,
     sharedApply,
@@ -68,7 +75,16 @@ class State extends StateBase {
     _stateValidationSchema;
     _activeWriterCountCache = new Map();
     _stateEventQueue = new StateEventQueue();
-    _viewUpdateListener;
+    _viewUpdateListener = () => {
+        this.handleViewUpdate().catch(error => {
+            if (!this.closing) console.error('Failed to read signed state events', error);
+        });
+    };
+    _fastForwardListener = () => {
+        this._stateEventQueue.fastForward(this.getSignedLength());
+        this._viewUpdateListener();
+        this._localIndexerUpdate();
+    };
     _localIndexerUpdate = () => this._emitEvent(CustomEventType.LOCAL_INDEXER_UPDATE);
     _confirmationWatch = null;
 
@@ -85,7 +101,6 @@ class State extends StateBase {
         this._store = store;
 
         this._stateValidationSchema = new StateValidationSchema(config);
-        this._viewUpdateListener = this.handleViewUpdate.bind(this);
         this._base = new Autobase(this._store, this._config.bootstrap, {
             ackInterval: ACK_INTERVAL,
             valueEncoding: AUTOBASE_VALUE_ENCODING,
@@ -119,7 +134,7 @@ class State extends StateBase {
         this._writingKey = this._base.local.key;
 
         // Catch-up events describe state which is already available at startup.
-        this._stateEventQueue.clear();
+        this._stateEventQueue.clear(this.getSignedLength());
         this._base.on('update', this._viewUpdateListener);
         await this._listeners()
         this._confirmationWatch = new ConfirmationWatch(this._base, { timeout: this._config.confirmationStallTimeout });
@@ -131,7 +146,7 @@ class State extends StateBase {
         this._confirmationWatch?.stop();
 
         this._base.off('update', this._viewUpdateListener);
-        this._base.off(EventType.FAST_FORWARD, this._localIndexerUpdate);
+        this._base.off(EventType.FAST_FORWARD, this._fastForwardListener);
         this._stateEventQueue.clear();
         this.removeAllListeners();
 
@@ -167,7 +182,7 @@ class State extends StateBase {
         });
 
         // A fast-forward can skip both membership and genesis operations in apply.
-        this._base.on(EventType.FAST_FORWARD, this._localIndexerUpdate);
+        this._base.on(EventType.FAST_FORWARD, this._fastForwardListener);
 
         this._base.on(EventType.WRITABLE, async () => {
             console.log("Current node is writable");

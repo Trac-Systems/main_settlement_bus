@@ -4,18 +4,28 @@ import Hypercore from 'hypercore';
 import { MerkleTreeBatch } from 'hypercore/lib/merkle-tree.js';
 import { wire } from 'hypercore/lib/messages.js';
 import Verifier from 'hypercore/lib/verifier.js';
-import { CONSENSUS_CONFIG_INDEX_SIZE, EntryType, EPOCH_BYTE_LENGTH, HASH_BYTE_LENGTH } from '../../../utils/constants.js';
+import {
+    CONSENSUS_CONFIG_INDEX_SIZE, EntryType, EPOCH_BYTE_LENGTH, HASH_BYTE_LENGTH,
+    LICENSE_BYTE_LENGTH, OperationType, UINT32_MAX
+} from '../../../utils/constants.js';
 import { isHexString, isTransactionRecordPut, sleep } from '../../../utils/helpers.js';
+import { ValidationError } from '../../../utils/errors.js';
 import tracCryptoApi from 'trac-crypto-api';
-import { isBufferValid, safeWriteUInt32BE } from '../../../utils/buffer.js';
+import { createMessage, isBufferValid, NULL_BUFFER, safeWriteUInt32BE, ZERO_WK } from '../../../utils/buffer.js';
 import addressUtils from '../utils/address.js';
 import adminEntryUtils from '../utils/adminEntry.js';
-import nodeEntryUtils from '../utils/nodeEntry.js';
+import nodeEntryUtils, { ZERO_BALANCE } from '../utils/nodeEntry.js';
+import { NodeRole } from '../utils/roles.js';
+import { BALANCE_FEE, toBalance } from '../utils/balance.js';
 import lengthEntryUtils from '../utils/lengthEntry.js';
 import transactionUtils from '../utils/transaction.js';
+import { safeDecodeApplyOperation } from '../../../codecs/apply/applyOperationCodec.js';
 import remote from 'hypercore/lib/fully-remote-proof.js';
 import { decodeVersionedConsensusConfig } from '../../../utils/consensusConfig.js';
-import { readEpochAppenderSelectionContext, readEpochAppendOutcome } from '../../consensus/epochAppenderSelection/epochAppenderSelectionLedgerReader.js';
+import { readSignedEvents } from '../readSignedEvents.js';
+import {
+    readEpochAppenderSelectionContext, readEpochAppendOutcome, withSignedEpochView
+} from '../../consensus/epochAppenderSelection/epochAppenderSelectionLedgerReader.js';
 import _ from 'lodash';
 
 /**
@@ -272,10 +282,11 @@ export const stateApi = baseState => class extends baseState {
      * Reads the node's signed roles, balances and license.
      *
      * @param {string} address Bech32m wallet address.
+     * @param {object} [options] Read options forwarded to the signed checkout.
      * @returns {Promise<NodeEntry|null>} Decoded node, or `null` for a missing or invalid record.
      */
-    async getNodeEntry(address) {
-        const nodeEntry = await this.getSigned(address);
+    async getNodeEntry(address, options) {
+        const nodeEntry = await this.getSigned(address, options);
         return nodeEntry ? nodeEntryUtils.decode(nodeEntry) : null;
     }
 
@@ -462,12 +473,15 @@ export const stateApi = baseState => class extends baseState {
      * Later events stay queued for the next update.
      *
      * @param {number} [signedLength] Signed application view length. Defaults to `getSignedLength()`.
-     * @returns {void}
+     * @param {Hyperbee} [view] The application view corresponding to the signed length.
+     * @returns {Promise<void>}
      */
-    handleViewUpdate(signedLength = this.getSignedLength()) {
-        this._stateEventQueue.flush(signedLength, (event, ...args) => {
-            this._emitEvent(event, ...args);
-        });
+    async handleViewUpdate(signedLength = this.getSignedLength(), view = this._base.view) {
+        await this._stateEventQueue.flush(
+            signedLength,
+            (event, ...args) => this._emitEvent(event, ...args),
+            update => readSignedEvents(view, this._config.addressPrefix, update)
+        );
     }
 
     /**
@@ -555,6 +569,177 @@ export const stateApi = baseState => class extends baseState {
      */
     async append(payload) {
         return this._writeQueue.add(() => this._base.append(payload));
+    }
+
+    /**
+     * Checks an admin whitelist operation against the live view inside the write queue.
+     * The ledger can still change between this check and consensus execution.
+     *
+     * @param {Buffer} payload Encoded APPEND_WHITELIST operation.
+     * @param {(from: number) => Promise<void>} [beforeAppend] Save the next local block index after preflight.
+     * @returns {Promise<number>} Local writer length after the append.
+     * @throws {Error} If the check or append fails.
+     */
+    async appendWhitelist(payload, beforeAppend) {
+        const value = b4a.from(payload);
+        return this._writeQueue.add(async () => {
+            await this._preflightWhitelist(value);
+            if (beforeAppend) await beforeAppend(this._base.local.length);
+            return this._base.append(value);
+        });
+    }
+
+    /**
+     * A rejected operation can advance the signed writer clock without writing
+     * to Hyperbee. Check both at the same signed system checkpoint.
+     * @param {{ txHash: string, writerKey: string, writerLength: number }} publication Local append receipt.
+     * @returns {Promise<'confirmed'|'pending'|'rejected'>} Result of the whitelist operation.
+     */
+    async getWhitelistOutcome({ txHash, writerKey, writerLength }) {
+        if (!this._base.signedLength) return 'pending';
+        return withSignedEpochView(this._base, async ({ system, view }) => {
+            if (await view.get(txHash, { update: false, timeout: 2000 })) return 'confirmed';
+            const writer = await system.get(b4a.from(writerKey, 'hex'), { timeout: 2000 });
+            return writer && writer.length >= writerLength ? 'rejected' : 'pending';
+        });
+    }
+
+    /**
+     * Checks local publication against one snapshot. The ledger can change before
+     * execution, so the contract validates the operation independently.
+     *
+     * @private
+     * @param {Buffer} payload Encoded APPEND_WHITELIST operation.
+     * @returns {Promise<void>} Resolves when the operation passes the local check.
+     * @throws {Error} If the payload is invalid or the local checks fail.
+     */
+    async _preflightWhitelist(payload) {
+        if (!b4a.isBuffer(payload) || payload.length > transactionUtils.MAXIMUM_OPERATION_PAYLOAD_SIZE) {
+            throw new ValidationError('Invalid whitelist payload.');
+        }
+        const op = safeDecodeApplyOperation(payload);
+        if (op?.type !== OperationType.APPEND_WHITELIST) {
+            throw new ValidationError('Expected APPEND_WHITELIST.');
+        }
+
+        const failure = reason => new ValidationError(`Whitelist operation failed preflight. ${reason}`);
+        if (!this._stateValidationSchema.validateAdminControlOperation(op)) {
+            throw failure('Invalid admin control operation.');
+        }
+
+        const snapshot = this._base.view.snapshot();
+        async function getEntry(key) {
+            const entry = await snapshot.get(key);
+            if (entry === null) return null;
+            if (!b4a.isBuffer(entry.value)) throw new Error('Invalid whitelist entry.');
+            return entry.value;
+        }
+
+        try {
+            const adminEntry = await getEntry(EntryType.ADMIN);
+            const admin = adminEntry && adminEntryUtils.decode(adminEntry, this._config.addressPrefix);
+            if (!admin || !(await this._verifyWhitelistRequest(op, admin))) {
+                throw failure('Invalid admin request or signature.');
+            }
+            if (!b4a.equals(op.aco.txv, await this.getIndexerSequenceState())) throw failure('Indexer sequence changed.');
+
+            const readerAddress = addressUtils.bufferToAddress(op.aco.ia, this._config.addressPrefix);
+            if (!readerAddress || b4a.equals(tracCryptoApi.address.decodeSafe(readerAddress), NULL_BUFFER)) {
+                throw failure('Invalid target address.');
+            }
+
+            const receipt = await getEntry(op.aco.tx.toString('hex'));
+            if (receipt !== null) throw failure('Transaction already applied.');
+
+            const reader = await getEntry(readerAddress);
+            if (nodeEntryUtils.isWhitelisted(reader)) throw failure('Address already whitelisted in the local view.');
+
+            const initialization = await getEntry(EntryType.INITIALIZATION);
+            if (initialization !== null && b4a.equals(initialization, safeWriteUInt32BE(0))) {
+                const account = await getEntry(admin.address);
+                if (!this._canPayWhitelistFee(account)) throw failure('The admin account cannot pay the fee.');
+            }
+
+            const canWhitelist = await this._canWhitelistReader(reader, getEntry);
+            if (!canWhitelist) throw failure('Cannot prepare the target account.');
+        } finally {
+            await snapshot.close();
+        }
+    }
+
+    /**
+     * Verifies the publishing writer and the signed admin request.
+     *
+     * @private
+     * @param {object} op Decoded whitelist operation.
+     * @param {AdminEntry} admin Registered administrator from the snapshot.
+     * @returns {Promise<boolean>} Whether this writer can publish the signed request.
+     */
+    async _verifyWhitelistRequest(op, admin) {
+        const signer = addressUtils.bufferToAddress(op.address, this._config.addressPrefix);
+        if (!signer || signer !== admin.address || !b4a.equals(admin.wk, this._base.local.key)) return false;
+
+        const publicKey = tracCryptoApi.address.decodeSafe(signer);
+        if (b4a.equals(publicKey, NULL_BUFFER)) return false;
+
+        const { aco } = op;
+        const message = createMessage(this._config.networkId, aco.txv, aco.ia, aco.in, OperationType.APPEND_WHITELIST);
+        if (message.length === 0) return false;
+        const hash = await tracCryptoApi.hash.blake3Safe(message);
+        return b4a.equals(hash, aco.tx) && tracCryptoApi.signature.verify(aco.is, aco.tx, publicKey);
+    }
+
+    /**
+     * Checks the admin debit on a copy because updating a balance mutates its buffer.
+     *
+     * @private
+     * @param {Buffer|null} account Encoded admin account from the snapshot.
+     * @returns {boolean} Whether the fee can be deducted and the resulting account encoded.
+     */
+    _canPayWhitelistFee(account) {
+        if (account === null) return false;
+        const admin = nodeEntryUtils.decode(account);
+        if (admin === null) return false;
+
+        const balance = toBalance(admin.balance);
+        if (!balance || !balance.greaterThanOrEquals(BALANCE_FEE)) return false;
+        const remaining = balance.sub(BALANCE_FEE);
+        return remaining !== null && isBufferValid(remaining.update(b4a.from(account)), nodeEntryUtils.NODE_ENTRY_SIZE);
+    }
+
+    /**
+     * Checks that the reader can be encoded, preserving the license of a previously banned node.
+     *
+     * @private
+     * @param {Buffer|null} reader Encoded reader account, or null for a new address.
+     * @param {(key: string) => Promise<Buffer|null>} getEntry Reads from the same local snapshot.
+     * @returns {Promise<boolean>} Whether the reader can be whitelisted.
+     * @throws {Error} If the counter cannot be incremented or the next license is already assigned.
+     */
+    async _canWhitelistReader(reader, getEntry) {
+        let updatedReader = null;
+        if (reader !== null) {
+            const account = nodeEntryUtils.decode(reader);
+            if (account === null) return false;
+            updatedReader = nodeEntryUtils.setRole(reader, NodeRole.WHITELISTED);
+            if (!isBufferValid(updatedReader, nodeEntryUtils.NODE_ENTRY_SIZE)) return false;
+            if (!b4a.equals(account.license, nodeEntryUtils.ZERO_LICENSE)) return true;
+        }
+
+        const count = await getEntry(EntryType.LICENSE_COUNT);
+        if (count !== null && (!isBufferValid(count, LICENSE_BYTE_LENGTH) || count.readUInt32BE(0) === UINT32_MAX)) {
+            throw new ValidationError('Cannot increment the license count.');
+        }
+        const newLicenseId = (count === null ? 0 : lengthEntryUtils.decodeBE(count)) + 1;
+        const existingLicense = await getEntry(EntryType.LICENSE_INDEX + newLicenseId);
+        if (existingLicense !== null) {
+            throw new ValidationError('License index already occupied.');
+        }
+        const license = lengthEntryUtils.encodeBE(newLicenseId);
+        const entry = reader === null
+            ? nodeEntryUtils.init(ZERO_WK, NodeRole.WHITELISTED, ZERO_BALANCE, license)
+            : nodeEntryUtils.setLicense(updatedReader, license);
+        return isBufferValid(entry, nodeEntryUtils.NODE_ENTRY_SIZE);
     }
 
     /**

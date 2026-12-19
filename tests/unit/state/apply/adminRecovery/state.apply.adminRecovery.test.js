@@ -1,4 +1,5 @@
 import b4a from 'b4a';
+import adminRecoveryChangesScenario from './adminRecoveryChangesScenario.js';
 import adminRecoveryHappyPathScenario from './adminRecoveryHappyPathScenario.js';
 import {
     setupAdminRecoveryScenario,
@@ -50,6 +51,7 @@ import addressUtils from '../../../../../src/core/state/utils/address.js';
 import { config } from '../../../../helpers/config.js';
 
 adminRecoveryHappyPathScenario();
+adminRecoveryChangesScenario();
 
 new RoleAccessOperationValidationScenario({
     title: 'State.apply adminRecovery rejects payloads when contract validation fails',

@@ -1,58 +1,52 @@
 import b4a from 'b4a';
 import { EntryType, OperationType } from '../../../../utils/constants.js';
 import tracCryptoApi from 'trac-crypto-api';
-import { createMessage, NULL_BUFFER } from '../../../../utils/buffer.js';
+import { createMessage, isBufferValid, NULL_BUFFER } from '../../../../utils/buffer.js';
 import addressUtils from '../../utils/address.js';
 import adminEntryUtils from '../../utils/adminEntry.js';
 import nodeEntryUtils, { setWritingKey } from '../../utils/nodeEntry.js';
-import { Status } from '../../utils/transaction.js';
 import { BALANCE_FEE, PERCENT_75, toBalance } from '../../utils/balance.js';
+import { ChangeType, putChange } from '../ApplyChanges.js';
 
 export const handleApplyAdminRecoveryOperation = baseState => class extends baseState {
 
+    /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
     async _handleApplyAdminRecoveryOperation(op, view, base, node, batch) {
         if (!this._stateValidationSchema.validateRoleAccessOperation(op)) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Contract schema validation failed.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Contract schema validation failed.");
+        }
 
         // if transaction is not complete, do not process it.
         if (!Object.hasOwn(op.rao, "vs") || !Object.hasOwn(op.rao, "va") || !Object.hasOwn(op.rao, "vn")) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Operation is not complete.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Operation is not complete.");
+        }
 
         // for additional security, nonces should be different.
         if (b4a.equals(op.rao.in, op.rao.vn)) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Nonces should not be the same.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Nonces should not be the same.");
+        }
 
         // addresses should be different.
         if (b4a.equals(op.address, op.rao.va)) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Addresses should be different.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Addresses should be different.");
+        }
 
         // signatures should be different.
         if (b4a.equals(op.rao.is, op.rao.vs)) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Signatures should be different.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Signatures should be different.");
+        }
 
         // Extract and validate the requester address and pubkey
         const requesterAdminAddressBuffer = op.address;
         const requesterAdminAddressString = addressUtils.bufferToAddress(requesterAdminAddressBuffer, this._config.addressPrefix);
         if (requesterAdminAddressString === null) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Requester address is invalid.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Requester address is invalid.");
+        }
 
         const requesterAdminPublicKey = tracCryptoApi.address.decodeSafe(requesterAdminAddressString);
         if (b4a.equals(requesterAdminPublicKey, NULL_BUFFER)) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Error while decoding requester public key.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Error while decoding requester public key.");
+        }
 
         // recreate requester message
         const requesterMessage = createMessage(
@@ -64,37 +58,32 @@ export const handleApplyAdminRecoveryOperation = baseState => class extends base
         );
 
         if (requesterMessage.length === 0) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Invalid requester message.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid requester message.");
+        }
 
         const hash = await tracCryptoApi.hash.blake3Safe(requesterMessage);
         if (!b4a.equals(hash, op.rao.tx)) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Message hash does not match the tx_hash.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Message hash does not match the tx_hash.");
+        }
 
         // verify requester signature
-        const isRequesterMessageVerifed = tracCryptoApi.signature.verify(op.rao.is, op.rao.tx, requesterAdminPublicKey);
+        const isRequesterMessageVerified = tracCryptoApi.signature.verify(op.rao.is, op.rao.tx, requesterAdminPublicKey);
         const txHashHexString = op.rao.tx.toString('hex');
-        if (!isRequesterMessageVerifed) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Failed to verify requester message signature.", node.from.key)
-            return Status.FAILURE;
-        };
+        if (!isRequesterMessageVerified) {
+            return this._failApply("Failed to verify requester message signature.");
+        }
 
         // Extract and validate the validator address and pubkey
         const validatorAddress = op.rao.va;
         const validatorAddressString = addressUtils.bufferToAddress(validatorAddress, this._config.addressPrefix);
         if (validatorAddressString === null) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Failed to validate validator address.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to validate validator address.");
+        }
 
         const validatorPublicKey = tracCryptoApi.address.decodeSafe(validatorAddressString);
         if (b4a.equals(validatorPublicKey, NULL_BUFFER)) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Failed to decode validator public key.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to decode validator public key.");
+        }
 
         // recreate validator message
         const validatorMessage = createMessage(
@@ -105,159 +94,142 @@ export const handleApplyAdminRecoveryOperation = baseState => class extends base
         );
 
         if (validatorMessage.length === 0) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Failed to verify validator message signature.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to verify validator message signature.");
+        }
 
         // verify validator signature
         const validatorHash = await tracCryptoApi.hash.blake3Safe(validatorMessage);
-        const isValidatorMessageVerifed = tracCryptoApi.signature.verify(op.rao.vs, validatorHash, validatorPublicKey);
-        if (!isValidatorMessageVerifed) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Failed to verify message signature.", node.from.key)
-            return Status.FAILURE;
-        };
+        const isValidatorMessageVerified = tracCryptoApi.signature.verify(op.rao.vs, validatorHash, validatorPublicKey);
+        if (!isValidatorMessageVerified) {
+            return this._failApply("Failed to verify message signature.");
+        }
 
-        // The writer key must NOT be linked to any address since this is an ADMIN recovery.
-        // Until the next release with indexer rotation, we simply enforce the new writer key.
-        const writerKeyHasBeenRegistered = await this._getRegisteredWriterKeyApply(batch, op.rao.iw.toString('hex'))
-        if (writerKeyHasBeenRegistered !== null) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Writer key already exists.", node.from.key)
-            return Status.FAILURE;
-        };
+        // Recovery requires a previously unregistered writer key.
+        const writerKeyHex = op.rao.iw.toString('hex');
+        const registeredOwner = await this._getRegisteredWriterKeyApply(batch, writerKeyHex);
+        if (registeredOwner !== null) {
+            return this._failApply("Writer key already exists.");
+        }
 
         // verify tx validity - prevent deferred execution attack
         const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
         if (indexersSequenceState === null) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Indexer sequence state is invalid.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Indexer sequence state is invalid.");
+        }
         if (!b4a.equals(op.rao.txv, indexersSequenceState)) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Transaction was not executed.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Transaction was not executed.");
+        }
 
         const validatorEntryBuffer = await this._getEntryApply(validatorAddressString, batch);
 
         // Validator consistency checks
         const isValidatorValid = await this._isValidatorValidApply(validatorEntryBuffer, node, op);
         if (!isValidatorValid) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Validator consistency check failed.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Validator consistency check failed.");
         }
 
         const adminEntry = await this._getEntryApply(EntryType.ADMIN, batch);
         const decodedAdminEntry = adminEntryUtils.decode(adminEntry, this._config.addressPrefix);
 
         if (decodedAdminEntry === null) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Failed to decode admin entry.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to decode admin entry.");
+        }
 
         const publicKeyAdminEntry = tracCryptoApi.address.decodeSafe(decodedAdminEntry.address);
         if (!b4a.equals(requesterAdminPublicKey, publicKeyAdminEntry)) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Admin public key does not match the node public key.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Admin public key does not match the node public key.");
+        }
 
-        // anti-replay attack
-        // NOTE: We would honestly keep this failure because in theory this should never happen.
+        // A replay of ADMIN_RECOVERY counts as an invalid operation.
         const opEntry = await this._getEntryApply(txHashHexString, batch);
         if (opEntry !== null) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Operation has already been applied.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Operation has already been applied.");
+        }
 
         const isOldWkInIndexerList = await this._isWriterKeyInIndexerListApply(decodedAdminEntry.wk, base);
         if (!isOldWkInIndexerList) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Old writer key is not in indexer list.", node.from.key)
-            return Status.FAILURE;
-        }; // Old admin wk is not in indexers entry
+            return this._failApply("Old writer key is not in indexer list.");
+        }
 
         // Update admin entry with new writing key
         const newAdminEntry = adminEntryUtils.encode(requesterAdminAddressBuffer, op.rao.iw, this._config.addressPrefix);
-        if (newAdminEntry.length === 0) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Invalid admin entry.", node.from.key)
-            return Status.FAILURE;
-        };
+        if (!isBufferValid(newAdminEntry, requesterAdminAddressBuffer.length + op.rao.iw.length)) {
+            return this._failApply("Invalid admin entry.");
+        }
 
         // Update node entry of the admin with new writing key
         const adminNodeEntry = await this._getEntryApply(requesterAdminAddressString, batch);
-        const newAdminNodeEntry = setWritingKey(adminNodeEntry, op.rao.iw)
+        const newAdminNodeEntry = setWritingKey(adminNodeEntry, op.rao.iw);
 
         const isNewWkInIndexerList = await this._isWriterKeyInIndexerListApply(op.rao.iw, base);
+        if (isNewWkInIndexerList === null) {
+            return this._failApply("Failed to verify indexer list.");
+        }
         if (isNewWkInIndexerList) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "New writer key is already in indexer list.", node.from.key)
-            return Status.FAILURE;
-        }; // New admin wk is already in indexers entry
-
-        // charging fee from the requester (admin)
-        const decodedAdminNodeEntry = nodeEntryUtils.decode(newAdminNodeEntry)
-        if (decodedAdminNodeEntry === null) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Failed to decode node entry.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("New writer key is already in indexer list.");
         }
 
-        const adminBalance = toBalance(decodedAdminNodeEntry.balance)
+        // charging fee from the requester (admin)
+        const decodedAdminNodeEntry = nodeEntryUtils.decode(newAdminNodeEntry);
+        if (decodedAdminNodeEntry === null) {
+            return this._failApply("Failed to decode node entry.");
+        }
+
+        const adminBalance = toBalance(decodedAdminNodeEntry.balance);
         if (adminBalance === null) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Invalid admin balance.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Invalid admin balance.");
         }
 
         if (!adminBalance.greaterThanOrEquals(BALANCE_FEE)) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Insufficient admin balance.", node.from.key)
-            return Status.IGNORE;
-        };
-        const updatedFee = adminBalance.sub(BALANCE_FEE)
-
-        if (updatedFee === null) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Failed to apply fee.", node.from.key)
-            return Status.FAILURE;
+            return this._ignoreApply("Insufficient admin balance.");
         }
-        const chargedAdminEntry = updatedFee.update(newAdminNodeEntry)
+
+        const updatedAdminBalance = adminBalance.sub(BALANCE_FEE);
+        if (updatedAdminBalance === null) {
+            return this._failApply("Failed to apply fee.");
+        }
+
+        const chargedAdminEntry = updatedAdminBalance.update(newAdminNodeEntry);
+        if (!isBufferValid(chargedAdminEntry, nodeEntryUtils.NODE_ENTRY_SIZE)) {
+            return this._failApply("Failed to update admin balance.");
+        }
 
         // Reward logic
         const validatorNodeEntry = nodeEntryUtils.decode(validatorEntryBuffer);
         if (validatorNodeEntry === null) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Invalid validator node entry.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid validator node entry.");
+        }
 
         const validatorBalance = toBalance(validatorNodeEntry.balance);
         if (validatorBalance === null) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Invalid validator balance.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid validator balance.");
+        }
 
         const newValidatorBalance = validatorBalance.add(BALANCE_FEE.percentage(PERCENT_75));
         if (newValidatorBalance === null) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Failed to transfer fee to validator.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        const updatedValidatorNodeEntry = newValidatorBalance.update(validatorEntryBuffer)
-        if (updatedValidatorNodeEntry === null) {
-            this._safeLogApply(OperationType.ADMIN_RECOVERY, "Failed to update validator balance.", node.from.key)
-            return Status.FAILURE;
-        };
-
-        // Revoke old wk and add new one as an indexer
-        await base.removeWriter(decodedAdminEntry.wk);
-        await base.addWriter(op.rao.iw, { indexer: true });
-        await batch.put(EntryType.WRITER_ADDRESS + op.rao.iw.toString('hex'), op.address);
-
-        // Remove the old admin entry and add the new one
-        await batch.put(EntryType.ADMIN, newAdminEntry);
-        // This updates the admin node entry with the new writer key and deducted fee.
-        await batch.put(requesterAdminAddressString, chargedAdminEntry);
-
-        // Actually pay the fee
-        await batch.put(validatorAddressString, updatedValidatorNodeEntry);
-        await batch.put(txHashHexString, node.value);
-
-        if (this._config.enableTxApplyLogs) {
-            console.info(`Admin has been recovered addr:wk:tx - ${requesterAdminAddressString}:${op.rao.iw.toString('hex')}:${txHashHexString}`);
+            return this._failApply("Failed to transfer fee to validator.");
         }
 
-        return Status.SUCCESS;
+        const updatedValidatorNodeEntry = newValidatorBalance.update(validatorEntryBuffer);
+        if (!isBufferValid(updatedValidatorNodeEntry, nodeEntryUtils.NODE_ENTRY_SIZE)) {
+            return this._failApply("Failed to update validator balance.");
+        }
+
+        // Autobase cannot remove the last indexer, even during a key rotation.
+        if (base.system.indexers.length === 1) {
+            return this._failApply("Cannot remove the last indexer.");
+        }
+
+        /** @type {import('../ApplyChanges.js').ApplyChange[]} */
+        const changes = [
+            { type: ChangeType.REMOVE_WRITER, key: decodedAdminEntry.wk },
+            { type: ChangeType.ADD_WRITER, key: op.rao.iw, isIndexer: true },
+            putChange(EntryType.WRITER_ADDRESS + writerKeyHex, op.address),
+            putChange(EntryType.ADMIN, newAdminEntry),
+            putChange(requesterAdminAddressString, chargedAdminEntry),
+            putChange(validatorAddressString, updatedValidatorNodeEntry),
+            putChange(txHashHexString, node.value)
+        ];
+        return this._successApply(changes, `Admin has been recovered addr:wk:tx - ${requesterAdminAddressString}:${writerKeyHex}:${txHashHexString}`);
     }
 };

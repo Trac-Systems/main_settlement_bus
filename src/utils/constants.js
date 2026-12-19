@@ -111,6 +111,7 @@ export const EventType = Object.freeze({
 export const CustomEventType = Object.freeze({
     IS_INDEXER: 'msb:is-indexer',
     LOCAL_INDEXER_UPDATE: 'msb:local-indexer-update',
+    MEMBERSHIP_RESYNC: 'msb:membership-resync',
     UNWRITABLE: 'msb:unwritable',
     IS_NON_INDEXER: 'msb:is-non-indexer',
     EPOCH_PROPOSAL_SUBMITTED: 'msb:epoch_proposal_submitted',
