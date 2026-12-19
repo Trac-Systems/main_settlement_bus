@@ -13,6 +13,7 @@ import { Status } from '../../../../src/core/state/utils/transaction.js';
 import { ChangeType, putChange } from '../../../../src/core/state/contracts/ApplyChanges.js';
 import { safeDecodeApplyOperation, safeEncodeApplyOperation } from '../../../../src/codecs/apply/applyOperationCodec.js';
 import { CustomEventType, EntryType, OperationType } from '../../../../src/utils/constants.js';
+import { getPendingWhitelist, setPendingWhitelist } from '../../../../src/utils/migrationUtils.js';
 import { buildAddAdminRequesterPayload } from './addAdmin/addAdminScenarioHelpers.js';
 import { initializeBalances, whitelistAddress } from './common/commonScenarioHelper.js';
 import { setupAddWriterScenario, buildAddWriterPayload, buildRemoveWriterPayload, selectWriterPeer } from './addWriter/addWriterScenarioHelpers.js';
@@ -31,10 +32,10 @@ async function openState(t, wallet, store = null) {
     return state;
 }
 
-async function setup(t) {
+async function setup(t, store = null) {
     const wallet = await createWallet();
     const reader = await createWallet();
-    const state = await openState(t, wallet);
+    const state = await openState(t, wallet, store);
     const bootstrap = state.base.local.key;
     const txv = await tracCryptoApi.hash.blake3(bootstrap);
     const factory = applyStateMessageFactory(wallet, overrideConfig({ bootstrap }));
@@ -58,7 +59,73 @@ async function checkpoint({ base }) {
     };
 }
 
-test('Whitelist preflight blocks a late failure before publishing a paid operation (#1535)', async t => {
+test('Whitelist confirmation distinguishes a pending append from a signed rejection', async t => {
+    const { state, wallet, reader, payload } = await setup(t);
+    const writerKey = state.writingKey.toString('hex');
+    const factory = applyStateMessageFactory(wallet, overrideConfig({ bootstrap: state.base.local.key }));
+    const other = await factory.buildCompleteAppendWhitelistMessage(
+        wallet.address, reader.address, await state.getIndexerSequenceState()
+    );
+    const otherPayload = safeEncodeApplyOperation(other);
+    await state._preflightWhitelist(otherPayload);
+    const receipt = {
+        writerKey,
+        writerLength: state.base.local.length + 1,
+        txHash: safeDecodeApplyOperation(payload).aco.tx.toString('hex')
+    };
+    t.is(await state.getWhitelistOutcome(receipt), 'pending');
+    t.is(await state.appendWhitelist(payload), receipt.writerLength);
+    t.is(await state.getWhitelistOutcome(receipt), 'confirmed');
+
+    // Both passed preflight, but the first publication has since taken the address.
+    const before = await checkpoint(state);
+    const writerLength = await state.append(otherPayload);
+    const after = await checkpoint(state);
+    t.is(after.viewLength, before.viewLength);
+    t.ok(after.systemLength > before.systemLength);
+    t.is(await state.getWhitelistOutcome({ writerKey, writerLength, txHash: other.aco.tx.toString('hex') }), 'rejected');
+    t.is(await state.getWhitelistOutcome(receipt), 'confirmed');
+});
+
+test('A pending whitelist publication survives a restart and can be cleared locally', async t => {
+    const [store] = await createStores(1, t);
+    const { state, wallet, reader, payload } = await setup(t, store);
+    const receipt = {
+        writerKey: state.writingKey.toString('hex'),
+        txHash: safeDecodeApplyOperation(payload).aco.tx.toString('hex'),
+        migrationNumber: 1
+    };
+    const before = state.base.local.length;
+    const writerLength = await state.appendWhitelist(payload, async from => {
+        t.is(from, before);
+        await setPendingWhitelist(state.base, reader.address, { ...receipt, from });
+        await state.base.append(null);
+    });
+    await state.close();
+    const reopened = await openState(t, wallet, store);
+    const pending = await getPendingWhitelist(reopened.base, reader.address);
+    t.alike(pending, { ...receipt, writerLength });
+    t.is(await reopened.getWhitelistOutcome(pending), 'confirmed');
+    await setPendingWhitelist(reopened.base, reader.address, null);
+    t.is(await getPendingWhitelist(reopened.base, reader.address), null);
+});
+
+test('An interruption after saving a whitelist marker leaves an unpublished address retryable', async t => {
+    const { state, reader, payload } = await setup(t);
+    const before = state.base.local.length;
+    await t.exception(() => state.appendWhitelist(payload, async from => {
+        await setPendingWhitelist(state.base, reader.address, {
+            from, writerKey: state.writingKey.toString('hex'),
+            txHash: safeDecodeApplyOperation(payload).aco.tx.toString('hex'), migrationNumber: 1
+        });
+        throw new Error('interrupted before append');
+    }), /interrupted before append/);
+    t.is(state.base.local.length, before);
+    t.is(await getPendingWhitelist(state.base, reader.address), null);
+    t.is(await state.appendWhitelist(payload), before + 1);
+});
+
+test('Whitelist preflight blocks a late failure before publishing a paid operation', async t => {
     const { state, wallet, reader, admin, disable, payload } = await setup(t);
     const before = await checkpoint(state);
     const init = nodeEntryUtils.init;
@@ -86,7 +153,7 @@ test('Whitelist preflight blocks a late failure before publishing a paid operati
     t.alike(await checkpoint(state), after, 'no duplicate or wrong-type blocks');
 });
 
-test('Whitelist preflight closes its snapshot on invalid license counters (#1535)', async t => {
+test('Whitelist preflight closes its snapshot on invalid license counters', async t => {
     const { state, payload } = await setup(t);
     const { view, local } = state.base;
     const before = local.length;
@@ -107,7 +174,7 @@ test('Whitelist preflight closes its snapshot on invalid license counters (#1535
     }
 });
 
-test('Apply closes its batch and propagates handler and flush errors (#1535)', async t => {
+test('Apply closes its batch and propagates handler and flush errors', async t => {
     const { state, payload } = await setup(t);
     const { base } = state;
     const nodes = [{ from: { key: base.local.key }, value: payload }];
@@ -135,7 +202,7 @@ for (const [operation, setupScenario, buildPayload] of [
     ['ADD_WRITER', setupAddWriterScenario, buildAddWriterPayload],
     ['REMOVE_INDEXER', setupRemoveIndexerScenario, buildRemoveIndexerPayload]
 ]) {
-    test(`${operation} reads the writer count before changing membership (#1535)`, async t => {
+    test(`${operation} reads the writer count before changing membership`, async t => {
         const context = await setupScenario(t);
         const { base, state } = context.adminBootstrap;
         const payload = await buildPayload(context);

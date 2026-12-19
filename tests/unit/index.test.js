@@ -5,6 +5,7 @@ import b4a from 'b4a';
 import tracCryptoApi from 'trac-crypto-api';
 import { WalletProvider } from 'trac-wallet';
 import { OperationType } from '../../src/utils/constants.js';
+import { ValidationError } from '../../src/utils/errors.js';
 import {
     encodeConsensusConfig,
     safeDecodeApplyOperation
@@ -161,15 +162,17 @@ if (isBareRuntime) {
         t.pass('skipped in Bare because esmock depends on node:module');
     });
 } else {
-    test('MainSettlementBus records only published whitelist addresses when preflight fails (#1535)', async t => {
+    async function setupWhitelistMigration(t) {
         const config = buildGenesisConfig();
         const wallet = await createWallet(config);
-        const provider = new WalletProvider(config);
-        const first = await provider.generate({ derivationPath: config.derivationPath });
-        const second = await provider.generate({ derivationPath: config.derivationPath });
+        const addresses = [1, 2, 3].map(i => tracCryptoApi.address.encode(config.addressPrefix, b4a.alloc(32, i)));
+        const metadata = new Map();
+        const errors = sinon.stub(console, 'error');
+        const warnings = sinon.stub(console, 'warn');
+        t.teardown(() => { errors.restore(); warnings.restore(); });
         const files = {
-            readAddressesFromWhitelistFile: sinon.stub().resolves([first.address, second.address]),
-            validateWhitelistMigrationData: sinon.stub().resolves(),
+            readAddressesFromWhitelistFile: sinon.stub().resolves([addresses[0]]),
+            getRecordedWhitelistAddresses: sinon.stub().callsFake(async () => new Set()),
             getNextMigrationNumber: sinon.stub().resolves(7),
             createWhitelistEntryFile: sinon.stub().resolves(),
             appendWhitelistAddress: sinon.stub().resolves()
@@ -182,14 +185,105 @@ if (isBareRuntime) {
         state.getAdminEntry.resolves(adminEntryFor(wallet, state));
         state.getNodeEntryUnsigned = sinon.stub().resolves(null);
         state.isAddressWhitelisted = sinon.stub().resolves(false);
-        state.appendWhitelist = sinon.stub().resolves();
-        state.appendWhitelist.onSecondCall().rejects(new Error('preflight failed'));
+        const blocks = new Map();
+        state.base.local = { key: state.writingKey, length: 11, get: async index => blocks.get(index) };
+        state.appendWhitelist = sinon.stub().callsFake(async (payload, beforeAppend) => {
+            const { local } = state.base;
+            await beforeAppend(local.length);
+            blocks.set(local.length, { node: { value: payload } });
+            return ++local.length;
+        });
+        state.getWhitelistOutcome = sinon.stub().resolves('confirmed');
+        state.base.getUserData = async key => metadata.get(key) ?? null;
+        state.base.setUserData = async (key, data) => data === null ? metadata.delete(key) : metadata.set(key, data);
+        return { msb, addresses, files, state, metadata, errors, warnings };
+    }
 
-        await t.exception(() => msb.handleWhitelistOperations(), /preflight failed/);
+    test('Whitelist skips invalid rows, reports preflight reasons and continues', async t => {
+        const { msb, addresses: [first, second, third], files, state, errors } = await setupWhitelistMigration(t);
+        files.readAddressesFromWhitelistFile.resolves([first, 'bad-address', second, third]);
+        state.appendWhitelist.onSecondCall().rejects(new ValidationError('The admin account cannot pay the fee.'));
+
+        await msb.handleWhitelistOperations();
         t.ok(files.createWhitelistEntryFile.calledOnceWith([], 7));
-        t.ok(files.appendWhitelistAddress.calledOnceWith(first.address, 7));
-        t.ok(state.appendWhitelist.firstCall.calledBefore(files.appendWhitelistAddress.firstCall));
+        t.alike(files.appendWhitelistAddress.args.map(([address]) => address), [first, third]);
+        t.ok(errors.calledWithMatch('bad-address'));
+        t.ok(errors.calledWithMatch(`${second}. The admin account cannot pay the fee.`));
+        t.is(state.getIndexerSequenceState.callCount, 3);
+        t.ok(state.getWhitelistOutcome.firstCall.calledBefore(files.appendWhitelistAddress.firstCall));
         t.ok(state.append.notCalled);
+    });
+
+    test('Whitelist retries a signed rejection and skips an already confirmed address on rerun', async t => {
+        const { msb, addresses: [first, second], files, state, errors, metadata } = await setupWhitelistMigration(t);
+        files.readAddressesFromWhitelistFile.resolves([first, second]);
+        state.getWhitelistOutcome.onFirstCall().resolves('rejected');
+        await msb.handleWhitelistOperations();
+        t.ok(errors.calledWithMatch(first));
+        t.ok(files.appendWhitelistAddress.calledOnceWith(second, 7));
+        t.is(metadata.size, 0);
+
+        state.isAddressWhitelisted.withArgs(second).resolves(true);
+        files.getRecordedWhitelistAddresses.resolves(new Set([second]));
+        files.getNextMigrationNumber.resolves(8);
+        await msb.handleWhitelistOperations();
+        t.is(state.appendWhitelist.callCount, 3);
+        t.ok(files.appendWhitelistAddress.secondCall.calledWith(first, 8));
+        t.is(files.appendWhitelistAddress.callCount, 2);
+    });
+
+    test('Whitelist reconciles pending transactions on rerun without another append', async t => {
+        const { msb, addresses: [address], files, state, metadata, warnings } = await setupWhitelistMigration(t);
+        state.getWhitelistOutcome.resolves('pending');
+        await msb.handleWhitelistOperations();
+        const txHash = safeDecodeApplyOperation(state.appendWhitelist.firstCall.args[0]).aco.tx.toString('hex');
+        t.ok(warnings.calledWithMatch(address));
+        t.ok(files.appendWhitelistAddress.notCalled);
+        t.is(metadata.size, 1);
+        const receipt = { writerKey: state.writingKey.toString('hex'), writerLength: 12, txHash, migrationNumber: 7 };
+        t.alike(state.getWhitelistOutcome.firstCall.args[0], receipt);
+
+        state.getWhitelistOutcome.resolves('confirmed');
+        await msb.handleWhitelistOperations();
+        t.alike(state.getWhitelistOutcome.lastCall.args[0], receipt);
+        t.ok(files.appendWhitelistAddress.calledOnceWith(address, 7));
+        t.ok(state.appendWhitelist.calledOnce);
+        t.ok(files.createWhitelistEntryFile.calledOnce);
+        t.is(metadata.size, 0);
+    });
+
+    test('Whitelist keeps its pending record when the writer block is unavailable', async t => {
+        const { msb, files, state, metadata } = await setupWhitelistMigration(t);
+        state.getWhitelistOutcome.resolves('pending');
+        await msb.handleWhitelistOperations();
+        state.base.local.get = sinon.stub().resolves(null);
+        await t.exception(() => msb.handleWhitelistOperations(), /Missing local writer block/);
+        t.is(metadata.size, 1);
+        t.ok(state.appendWhitelist.calledOnce);
+        t.ok(files.appendWhitelistAddress.notCalled);
+    });
+
+    test('A legacy whitelist CSV row cannot block a retry or create a duplicate record', async t => {
+        const { msb, addresses: [address], files, state } = await setupWhitelistMigration(t);
+        files.getRecordedWhitelistAddresses.resolves(new Set([address]));
+        await msb.handleWhitelistOperations();
+        t.ok(state.appendWhitelist.calledOnce);
+        t.ok(state.getWhitelistOutcome.calledOnce);
+        t.ok(files.appendWhitelistAddress.notCalled);
+    });
+
+    test('Whitelist aborts on a journal error and recovers without resubmitting', async t => {
+        const { msb, addresses: [first, second], files, state, metadata } = await setupWhitelistMigration(t);
+        files.readAddressesFromWhitelistFile.resolves([first, second]);
+        files.appendWhitelistAddress.onFirstCall().rejects(new Error('disk full'));
+        await t.exception(() => msb.handleWhitelistOperations(), /disk full/);
+        t.ok(state.appendWhitelist.calledOnce);
+        t.is(metadata.size, 1);
+        files.readAddressesFromWhitelistFile.resolves([first]);
+        await msb.handleWhitelistOperations();
+        t.is(metadata.size, 0);
+        t.ok(files.appendWhitelistAddress.secondCall.calledWith(first, 7));
+        t.ok(state.appendWhitelist.calledOnce);
     });
 
     test('MainSettlementBus logs local autobase role status', async t => {
