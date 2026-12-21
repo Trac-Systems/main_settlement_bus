@@ -91,6 +91,7 @@ const TRANSITIONS = {
     [EPOCH_STATES.BUILD_SET_EPOCH]: Object.freeze({
         [EPOCH_EVENTS.SET_EPOCH_BUILT]: EPOCH_STATES.WAIT_FOR_APPEND_REPLIES,
     }),
+    // The selector collects individual votes. A refusal leaves the round here while quorum is possible.
     [EPOCH_STATES.WAIT_FOR_APPEND_REPLIES]: Object.freeze({
         [EPOCH_EVENTS.APPEND_REPLIES_COLLECTED]: EPOCH_STATES.REFRESH_SIGNED_STATE_BEFORE_APPEND,
         [EPOCH_EVENTS.APPEND_REPLY_COLLECTION_FAILED]: EPOCH_STATES.BACKOFF,

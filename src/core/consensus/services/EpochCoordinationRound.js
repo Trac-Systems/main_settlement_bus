@@ -301,6 +301,11 @@ export class EpochCoordinationRound {
      * @returns {Promise<void>}
      */
     async #handleInitializeVdf(roundContext, epochStateMachine) {
+        if (!this.#state.isIndexer()) {
+            await roundContext.finishAndScheduleNextRound(this.#roundIntervalMs);
+            return;
+        }
+
         const { currentEpochHash, vdfDifficulty, vdfDiscriminantSize, currentEpoch } = roundContext;
 
         const challenge = createMessage(
@@ -744,17 +749,16 @@ export class EpochCoordinationRound {
             return;
         }
         this.#logger.error(`[EpochCoordinationRound] append outcome unresolved: ${error.message}`);
-        const activeReservation = this.#appenderSelector.activeReservation;
+        let activeReservation = this.#appenderSelector.activeReservation;
         if (activeReservation?.phase === EpochAppenderSelectionPhase.HELD) {
-            // Without the durable marker no append could have started, so cancellation is safe.
-            const released = await this.#appenderSelector.cancel(selectionRequest.requestId);
-            if (released && this.#isRoundActive() && this.#selectionRequest === selectionRequest) {
-                this.#selectionRequest = null;
-                await epochStateMachine.send(EPOCH_EVENTS.APPEND_REJECTED);
-            }
-            return;
+            await this.#appenderSelector.cancel(selectionRequest.requestId);
+            if (!this.#isRoundActive() || this.#selectionRequest !== selectionRequest) return;
+
+            // A queued peer grant can clear HELD before cancel runs, leaving no outcome to poll.
+            activeReservation = this.#appenderSelector.activeReservation;
         }
         if (!activeReservation && !this.#appenderSelector.getRecordedAppendOutcome(selectionRequest.requestId)) {
+            clearTimeout(this.#appendOutcomeTimer);
             this.#selectionRequest = null;
             await epochStateMachine.send(EPOCH_EVENTS.APPEND_REJECTED);
         }
@@ -786,9 +790,9 @@ export class EpochCoordinationRound {
     }
 
     /**
-     * Sends an FSM event for the signed append result or selection expiry. EPOCH_CREATED can arrive
-     * before the epoch is signed, so the event starts a check. A result is used only if it still
-     * belongs to this round's current request.
+     * Sends an FSM event for the signed append result or selection expiry.
+     * An epoch notification can cover several epochs after catch-up. Only use
+     * an outcome that still belongs to the current request.
      *
      * @returns {Promise<void>}
      */
@@ -822,7 +826,7 @@ export class EpochCoordinationRound {
                 await this.#epochStateMachine.send(event);
                 return;
             }
-            // The event itself may come from speculative apply. Read signed state.
+            // A timer or a notification can trigger this check.
             if (!waitingForAppendOutcome && this.#epochStateMachine.state !== EPOCH_STATES.APPEND_SET_EPOCH) {
                 const epoch = await this.#state.getCurrentEpoch();
                 if (!this.#isRoundActive() || this.#selectionRequest !== selectionRequest) return;

@@ -36,64 +36,56 @@ class PartialRoleAccessValidator extends PartialOperationValidator {
         return true;
     }
 
-    async isRequesterAllowedToChangeRole(payload) {
-        const {type} = payload;
+    #validateWriterRole(type, nodeAddress, nodeEntry) {
+        if (!nodeEntry) {
+            throw new V1ProtocolError(
+                NetworkResultCode.RESULT_CODE_ROLE_NODE_ENTRY_NOT_FOUND,
+                `Node with address ${nodeAddress} entry does not exist.`
+            );
+        }
 
         if (type === OperationType.ADD_WRITER) {
-            const nodeAddress = bufferToAddress(payload.address, this.#config.addressPrefix);
-            const nodeEntry = await this.state.getNodeEntry(nodeAddress);
-            if (!nodeEntry) {
-                throw new V1ProtocolError(
-                    NetworkResultCode.RESULT_CODE_ROLE_NODE_ENTRY_NOT_FOUND,
-                    `Node with address ${nodeAddress} entry does not exist.`
-                );
-            }
-
-            const isNodeAlreadyWriter = nodeEntry.isWriter;
-            if (isNodeAlreadyWriter) {
+            if (nodeEntry.isWriter) {
                 throw new V1ProtocolError(
                     NetworkResultCode.RESULT_CODE_ROLE_NODE_ALREADY_WRITER,
                     `Node with address ${nodeAddress} is already a writer.`
                 );
             }
 
-            const isNodeWhitelisted = nodeEntry.isWhitelisted;
-            if (!isNodeWhitelisted) {
+            if (!nodeEntry.isWhitelisted) {
                 throw new V1ProtocolError(
                     NetworkResultCode.RESULT_CODE_ROLE_NODE_NOT_WHITELISTED,
                     `Node with address ${nodeAddress} is not whitelisted.`
                 );
             }
             return;
+        }
 
-        } else if (type === OperationType.REMOVE_WRITER) {
+        if (!nodeEntry.isWriter) {
+            throw new V1ProtocolError(
+                NetworkResultCode.RESULT_CODE_ROLE_NODE_NOT_WRITER,
+                `Node with address ${nodeAddress} is not a writer.`
+            );
+        }
+        if (nodeEntry.isIndexer) {
+            throw new V1ProtocolError(
+                NetworkResultCode.RESULT_CODE_ROLE_NODE_IS_INDEXER,
+                `Node with address ${nodeAddress} is an indexer.`
+            );
+        }
+    }
+
+    async isRequesterAllowedToChangeRole(payload) {
+        const {type} = payload;
+
+        if (type === OperationType.ADD_WRITER || type === OperationType.REMOVE_WRITER) {
             const nodeAddress = bufferToAddress(payload.address, this.#config.addressPrefix);
-            const nodeEntry = await this.state.getNodeEntry(nodeAddress);
-            if (!nodeEntry) {
-                throw new V1ProtocolError(
-                    NetworkResultCode.RESULT_CODE_ROLE_NODE_ENTRY_NOT_FOUND,
-                    `Node with address ${nodeAddress} entry does not exist.`
-                );
-            }
-
-            const isAlreadyWriter = nodeEntry.isWriter;
-            if (!isAlreadyWriter) {
-                throw new V1ProtocolError(
-                    NetworkResultCode.RESULT_CODE_ROLE_NODE_NOT_WRITER,
-                    `Node with address ${nodeAddress} is not a writer.`
-                );
-            }
-
-            const isAlreadyIndexer = nodeEntry.isIndexer;
-            if (isAlreadyIndexer) {
-                throw new V1ProtocolError(
-                    NetworkResultCode.RESULT_CODE_ROLE_NODE_IS_INDEXER,
-                    `Node with address ${nodeAddress} is an indexer.`
-                );
-            }
+            this.#validateWriterRole(type, nodeAddress, await this.state.getNodeEntry(nodeAddress));
+            this.#validateWriterRole(type, nodeAddress, await this.state.getNodeEntryUnsigned(nodeAddress));
             return;
+        }
 
-        } else if (type === OperationType.ADMIN_RECOVERY) {
+        if (type === OperationType.ADMIN_RECOVERY) {
             const adminEntry = await this.state.getAdminEntry();
             if (!adminEntry) {
                 throw new V1ProtocolError(NetworkResultCode.RESULT_CODE_ROLE_ADMIN_ENTRY_MISSING, 'Admin entry does not exist.');

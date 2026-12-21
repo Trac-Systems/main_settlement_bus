@@ -150,6 +150,25 @@ if (isBareRuntime) {
         t.is(await context.service.start(), true);
     });
 
+    test('a late VDF startup failure cannot disable a later promotion', async t => {
+        const { service, vdfManager } = await setup();
+        t.teardown(() => service.close());
+        const opening = deferred();
+        vdfManager.open.onSecondCall().returns(opening.promise);
+        const firstStart = service.start();
+        t.ok(service.coordinationEnabled, 'promotion is pending');
+        t.absent(service.isSchedulerRunning);
+
+        await service.stop(false);
+        t.absent(service.coordinationEnabled, 'demotion cancels the pending start');
+        const nextStart = service.start();
+        opening.reject(new Error('previous startup failed'));
+        t.absent(await firstStart);
+        t.ok(await nextStart);
+        t.ok(service.coordinationEnabled);
+        t.ok(service.isSchedulerRunning);
+    });
+
     test('start accepts the initial delay from SchedulableService', async t => {
         const clock = sinon.useFakeTimers();
         let context;

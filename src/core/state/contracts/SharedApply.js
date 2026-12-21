@@ -1,5 +1,5 @@
 import b4a from 'b4a';
-import { CONSENSUS_CONFIG_SCHEMA_VERSION_BYTE_LENGTH, ConsensusVersion, EntryType, VDF_PROOF_BYTE_LENGTHS } from '../../../utils/constants.js';
+import { CONSENSUS_CONFIG_SCHEMA_VERSION_BYTE_LENGTH, ConsensusVersion, EntryType, LICENSE_BYTE_LENGTH, UINT32_MAX, VDF_PROOF_BYTE_LENGTHS } from '../../../utils/constants.js';
 import tracCryptoApi from 'trac-crypto-api';
 import { deepCopyBuffer, isBufferValid, isZeroBuffer, NULL_BUFFER, safeReadUint8, safeWriteUInt32BE } from '../../../utils/buffer.js';
 import { safeDecodeVdfConfig } from '../../../codecs/consensus/v1/vdfConfigCodec.js';
@@ -9,8 +9,40 @@ import nodeEntryUtils, { NODE_ENTRY_SIZE } from '../utils/nodeEntry.js';
 import nodeRoleUtils from '../utils/roles.js';
 import lengthEntryUtils from '../utils/lengthEntry.js';
 import { BALANCE_FEE, BALANCE_TO_STAKE, BALANCE_ZERO, toBalance, toTerm } from '../utils/balance.js';
+import { Status } from '../utils/transaction.js';
+import { ChangeType, putChange } from './ApplyChanges.js';
+
+/**
+ * @typedef {object} PreparedOperation
+ * @property {number} status
+ * @property {import('./ApplyChanges.js').ApplyChange[]} changes Ordered effects of one operation.
+ * @property {string} [reason]
+ * @property {string} [log] Optional transaction log for a successfully staged operation.
+ */
 
 export const sharedApply = baseState => class extends baseState {
+
+    /** @returns {PreparedOperation} */
+    _failApply(reason) {
+        return { status: Status.FAILURE, changes: [], reason };
+    }
+
+    /** @returns {PreparedOperation} */
+    _ignoreApply(reason) {
+        return { status: Status.IGNORE, changes: [], reason };
+    }
+
+    /**
+     * @param {PreparedOperation['changes']} changes
+     * @param {string} [log]
+     * @returns {PreparedOperation}
+     */
+    _successApply(changes, log) {
+        /** @type {PreparedOperation} */
+        const result = { status: Status.SUCCESS, changes };
+        if (log && this._config.enableTxApplyLogs) result.log = log;
+        return result;
+    }
 
     _validateConsensusConfigApply(consensusConfig) {
         if (!isBufferValid(consensusConfig?.sv, CONSENSUS_CONFIG_SCHEMA_VERSION_BYTE_LENGTH)) {
@@ -100,11 +132,10 @@ export const sharedApply = baseState => class extends baseState {
      *
      * @param {Object} batch - The current Hyperbee batch instance used for reading state.
      * @param {string} writingKey - The writing key in hex string format.
-     * @returns {Buffer|null} The address buffer assigned to the writing key, or null if not registered.
+     * @returns {Promise<Buffer|null>} Address assigned to the writing key, or null if unregistered.
      */
     async _getRegisteredWriterKeyApply(batch, writingKey) {
-        const entry = await batch.get(EntryType.WRITER_ADDRESS + writingKey);
-        return deepCopyBuffer(entry?.value)
+        return this._getEntryApply(EntryType.WRITER_ADDRESS + writingKey, batch);
     }
 
     async _isApplyInitalizationDisabled(batch) {
@@ -118,21 +149,12 @@ export const sharedApply = baseState => class extends baseState {
     }
 
     async _updateWritersIndex(batch) {
-        // Retrieve and increment the writers length entry
-        let length = await this._getEntryApply(EntryType.WRITERS_LENGTH, batch);
-        let incrementedLength = null;
-        if (length === null) {
-            // Initialize the writers length entry if it does not exist
-            const bufferedLength = lengthEntryUtils.init(0);
-            length = lengthEntryUtils.decodeBE(bufferedLength);
-            incrementedLength = lengthEntryUtils.incrementBE(length);
-        } else {
-            // Decode and increment the existing writers length entry
-            length = lengthEntryUtils.decodeBE(length);
-            incrementedLength = lengthEntryUtils.incrementBE(length);
-        }
+        const count = await this._getEntryApply(EntryType.WRITERS_LENGTH, batch);
+        if (count !== null && !isBufferValid(count, 4)) return null;
 
-        return { length, incrementedLength }
+        const length = count === null ? 0 : lengthEntryUtils.decodeBE(count);
+        if (length === UINT32_MAX) return null;
+        return { length, incrementedLength: lengthEntryUtils.incrementBE(length) };
     }
 
     _safeLogApply(operationType = "Common", errorMessage, writingKey = null) {
@@ -241,133 +263,104 @@ export const sharedApply = baseState => class extends baseState {
 
     }
 
-    async _validatorPenaltyApply(writingKeyBuffer, batch, base, invalidOperations) {
+    /** @returns {Promise<PreparedOperation>} */
+    async _prepareValidatorPenalty(writingKeyBuffer, batch, invalidOperations) {
         const adminEntryBuffer = await this._getEntryApply(EntryType.ADMIN, batch);
         if (adminEntryBuffer === null) {
-            this._safeLogApply("ValidatorPenalty", "Admin entry not found", writingKeyBuffer);
-            return;
+            return this._failApply("Admin entry not found");
         }
         const adminEntry = adminEntryUtils.decode(adminEntryBuffer, this._config.addressPrefix);
         if (adminEntry === null) {
-            this._safeLogApply("ValidatorPenalty", "Failed to decode admin entry", writingKeyBuffer);
-            return;
+            return this._failApply("Failed to decode admin entry");
         }
 
         if (b4a.equals(adminEntry.wk, writingKeyBuffer)) {
-            this._safeLogApply("ValidatorPenalty", "Admin cannot be penalized", writingKeyBuffer);
-            return;
+            return this._ignoreApply("Admin cannot be penalized");
         }
 
-        // In theory, none of the negative cases in the if-statements should occur. They are added only for safety reasons.
         const validatorWk = writingKeyBuffer.toString('hex');
 
         const validatorAddressBuffer = await this._getRegisteredWriterKeyApply(batch, validatorWk);
         if (validatorAddressBuffer === null) {
-            this._safeLogApply("ValidatorPenalty", `No validator found for writing key: ${validatorWk}`, writingKeyBuffer);
-            return;
+            return this._failApply(`No validator found for writing key: ${validatorWk}`);
         }
 
         const validatorAddressString = addressUtils.bufferToAddress(validatorAddressBuffer, this._config.addressPrefix);
         if (validatorAddressString === null) {
-            this._safeLogApply("ValidatorPenalty", `Invalid validator address: ${validatorAddressString}`, writingKeyBuffer);
-            return;
+            return this._failApply(`Invalid validator address: ${validatorAddressString}`);
         }
 
         const validatorPublicKey = tracCryptoApi.address.decodeSafe(validatorAddressString);
         if (b4a.equals(validatorPublicKey, NULL_BUFFER)) {
-            this._safeLogApply("ValidatorPenalty", `Failed to decode validator public key: ${validatorAddressString}`, writingKeyBuffer);
-            return;
+            return this._failApply(`Failed to decode validator public key: ${validatorAddressString}`);
         }
 
         const validatorNodeEntryBuffer = await this._getEntryApply(validatorAddressString, batch);
         if (validatorNodeEntryBuffer === null) {
-            this._safeLogApply("ValidatorPenalty", `No node entry found for validator address: ${validatorAddressString}`, writingKeyBuffer);
-            return;
+            return this._failApply(`No node entry found for validator address: ${validatorAddressString}`);
         }
 
         const decodedValidatorNodeEntry = nodeEntryUtils.decode(validatorNodeEntryBuffer);
         if (decodedValidatorNodeEntry === null) {
-            this._safeLogApply("ValidatorPenalty", `Failed to decode validator node entry for address: ${validatorAddressString}`, writingKeyBuffer);
-            return;
+            return this._failApply(`Failed to decode validator node entry for address: ${validatorAddressString}`);
+        }
+
+        // The generic writer penalty must not change the consensus membership.
+        if (decodedValidatorNodeEntry.isIndexer) {
+            return this._ignoreApply("Indexer cannot be penalized");
         }
 
         const stakedBalance = toBalance(decodedValidatorNodeEntry.stakedBalance);
 
         if (stakedBalance === null) {
-            this._safeLogApply("ValidatorPenalty", `Invalid staked balance for validator address: ${validatorAddressString}`, writingKeyBuffer);
-            return;
+            return this._failApply(`Invalid staked balance for validator address: ${validatorAddressString}`);
         }
 
         const penalty = BALANCE_FEE.mul(toTerm(BigInt(invalidOperations)));
 
         if (penalty === null) {
-            this._safeLogApply("ValidatorPenalty", `Failed to calculate penalty for validator address: ${validatorAddressString}`, writingKeyBuffer);
-            return;
+            return this._failApply(`Failed to calculate penalty for validator address: ${validatorAddressString}`);
         }
 
         const deductedStakedBalance = penalty.greaterThanOrEquals(stakedBalance) ? BALANCE_ZERO : stakedBalance.sub(penalty);
 
         if (deductedStakedBalance === null) {
-            this._safeLogApply("ValidatorPenalty", `Failed to subtract penalty from staked balance for validator address: ${validatorAddressString}`, writingKeyBuffer);
-            return;
+            return this._failApply(`Failed to subtract penalty from staked balance for validator address: ${validatorAddressString}`);
         }
 
+        // Return any stake left after the penalty to the writer's liquid balance.
+        let entry = validatorNodeEntryBuffer;
         if (deductedStakedBalance.greaterThan(BALANCE_ZERO)) {
-
             const currentBalance = toBalance(decodedValidatorNodeEntry.balance);
             if (currentBalance === null) {
-                this._safeLogApply("ValidatorPenalty", `Invalid balance for validator address: ${validatorAddressString}`, writingKeyBuffer);
-                return;
+                return this._failApply(`Invalid balance for validator address: ${validatorAddressString}`);
             }
 
             const newBalance = currentBalance.add(deductedStakedBalance);
             if (newBalance === null) {
-                this._safeLogApply("ValidatorPenalty", `Failed to add remaining staked balance to balance for validator address: ${validatorAddressString}`, writingKeyBuffer);
-                return;
+                return this._failApply(`Failed to add remaining staked balance to balance for validator address: ${validatorAddressString}`);
             }
 
-            const updatedNodeEntryWithBalance = newBalance.update(validatorNodeEntryBuffer);
-            if (updatedNodeEntryWithBalance === null) {
-                this._safeLogApply("ValidatorPenalty", `Failed to update node entry with new balance for validator address: ${validatorAddressString}`, writingKeyBuffer);
-                return;
+            entry = newBalance.update(entry);
+            if (!isBufferValid(entry, NODE_ENTRY_SIZE)) {
+                return this._failApply(`Failed to update node entry with new balance for validator address: ${validatorAddressString}`);
             }
-
-            const updatedNodeEntryWithAllBalances = nodeEntryUtils.setStakedBalance(updatedNodeEntryWithBalance, BALANCE_ZERO.value);
-            if (updatedNodeEntryWithAllBalances === null) {
-                this._safeLogApply("ValidatorPenalty", `Failed to update node entry with new staked balance for validator address: ${validatorAddressString}`, writingKeyBuffer);
-                return;
-            }
-
-            const downgradedNodeEntry = nodeEntryUtils.setRole(updatedNodeEntryWithAllBalances, nodeRoleUtils.NodeRole.WHITELISTED);
-
-            if (downgradedNodeEntry === null) {
-                this._safeLogApply("ValidatorPenalty", `Failed to downgrade validator to whitelisted for address: ${validatorAddressString}`, writingKeyBuffer);
-                return;
-            }
-
-            await base.removeWriter(writingKeyBuffer);
-            await batch.put(validatorAddressString, downgradedNodeEntry);
-
-            return;
-
-        } else {
-            const updatedNodeEntryZeroStakedBalance = nodeEntryUtils.setStakedBalance(validatorNodeEntryBuffer, BALANCE_ZERO.value);
-            if (updatedNodeEntryZeroStakedBalance === null) {
-                this._safeLogApply("ValidatorPenalty", `Failed to update node entry with new staked balance for validator address: ${validatorAddressString}`, writingKeyBuffer);
-                return;
-            }
-
-            const downgradedNodeEntry = nodeEntryUtils.setRole(updatedNodeEntryZeroStakedBalance, nodeRoleUtils.NodeRole.WHITELISTED);
-            if (downgradedNodeEntry === null) {
-                this._safeLogApply("ValidatorPenalty", `Failed to downgrade validator to whitelisted for address: ${validatorAddressString}`, writingKeyBuffer);
-                return;
-            }
-
-            await base.removeWriter(writingKeyBuffer);
-            await batch.put(validatorAddressString, downgradedNodeEntry);
-
-            return;
         }
+
+        const unstakedEntry = nodeEntryUtils.setStakedBalance(entry, BALANCE_ZERO.value);
+        if (!isBufferValid(unstakedEntry, NODE_ENTRY_SIZE)) {
+            return this._failApply(`Failed to update node entry with new staked balance for validator address: ${validatorAddressString}`);
+        }
+
+        const downgradedEntry = nodeEntryUtils.setRole(unstakedEntry, nodeRoleUtils.NodeRole.WHITELISTED);
+        if (!isBufferValid(downgradedEntry, NODE_ENTRY_SIZE)) {
+            return this._failApply(`Failed to downgrade validator to whitelisted for address: ${validatorAddressString}`);
+        }
+
+        return this._successApply([
+            { type: ChangeType.REMOVE_WRITER, key: writingKeyBuffer },
+            putChange(validatorAddressString, downgradedEntry)
+        ]);
     }
 
     async _applyGetLicenseCount(batch) {
@@ -375,20 +368,20 @@ export const sharedApply = baseState => class extends baseState {
     }
 
     async _applyAssignNewLicense(batch) {
-        let licenseCount = await this._applyGetLicenseCount(batch)
-        let newLicenseLength;
-        if (licenseCount === null) {
-            // Initialize the writers length entry if it does not exist
-            const bufferedLength = lengthEntryUtils.init(0);
-            licenseCount = lengthEntryUtils.decodeBE(bufferedLength);
-            newLicenseLength = lengthEntryUtils.incrementBE(licenseCount);
-        } else {
-            // Decode and increment the existing writers length entry
-            licenseCount = lengthEntryUtils.decodeBE(licenseCount);
-            newLicenseLength = lengthEntryUtils.incrementBE(licenseCount);
+        const count = await this._applyGetLicenseCount(batch);
+        if (count !== null && !isBufferValid(count, LICENSE_BYTE_LENGTH)) {
+            return { reason: 'Invalid license count.' };
         }
-        const decodedNewLicenseLength = lengthEntryUtils.decodeBE(newLicenseLength);
 
-        return { newLicenseLength, decodedNewLicenseLength };
+        const current = count === null ? 0 : lengthEntryUtils.decodeBE(count);
+        if (current === UINT32_MAX) return { reason: 'Cannot increment the license count.' };
+
+        const id = current + 1;
+        if (await this._getEntryApply(EntryType.LICENSE_INDEX + id, batch) !== null) {
+            return { reason: 'License index already occupied.' };
+        }
+        const value = safeWriteUInt32BE(id);
+        if (!isBufferValid(value, LICENSE_BYTE_LENGTH)) return { reason: 'Failed to encode the license.' };
+        return { id, value };
     }
 };

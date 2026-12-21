@@ -19,6 +19,7 @@ import { addressToBuffer } from '../../../../../src/core/state/utils/address.js'
 import { EntryType, ConsensusResultCode } from '../../../../../src/utils/constants.js';
 import { uint16ToBuffer, uint32ToBuffer, uint64ToBuffer, uint8ToBuffer, createMessage } from '../../../../../src/utils/buffer.js';
 import { config } from '../../../../helpers/config.js';
+import { keepBareAliveForVdf } from '../../../../helpers/vdf.js';
 
 const isBare = typeof globalThis.Bare !== 'undefined';
 
@@ -69,6 +70,7 @@ export async function computeRealVdfSolution(
  * covered once the EpochCoordinatorService integration/e2e tests exist with real replication.
  */
 export async function setupSetEpochScenario(t) {
+    keepBareAliveForVdf(t);
     const context = await setupAdminNetwork(t, { nodes: 2 });
     await initializeGenesisEpoch(context);
     context.setEpochScenario = { indexerPeers: [context.adminBootstrap] };

@@ -7,6 +7,7 @@ import { testKeyPair1, testKeyPair2, testKeyPair3 } from '../../../fixtures/appl
 import { publicKeyToAddress } from '../../../../src/utils/helpers.js';
 import { PeerConnectionManagerError } from '../../../../src/core/network/shared/PeerConnectionManager.js';
 import { ValidatorPendingRequestServiceTimeoutError } from '../../../../src/core/network/protocols/validators/v1/ValidatorPendingRequestService.js';
+import { V1ProtocolError } from '../../../../src/core/network/protocols/validators/v1/V1ProtocolError.js';
 import { WalletProvider } from 'trac-wallet';
 import { config, overrideConfig } from '../../../helpers/config.js';
 
@@ -305,13 +306,19 @@ test('ValidatorMessageOrchestrator.send timeout split: TIMEOUT result code stays
     t.is(validatorConnectionManager.remove.callCount, 1);
 });
 
-test('ValidatorMessageOrchestrator.send validation split: thrown validation error goes through catch', async t => {
+test('ValidatorMessageOrchestrator.send retries with another validator after an invalid completion signature', async t => {
     const config = overrideConfig({ maxRetries: 2 });
     const sendSingleMessage = sinon.stub();
-    sendSingleMessage.onFirstCall().rejects(new Error('validator response validation failed'));
+    sendSingleMessage.onFirstCall().rejects(new V1ProtocolError(
+        NetworkResultCode.RESULT_CODE_TX_SIGNATURE_INVALID, 'Invalid validator signature'
+    ));
     sendSingleMessage.onSecondCall().resolves(NetworkResultCode.RESULT_CODE_OK);
 
-    const validatorConnectionManager = createValidatorConnectionManager({ sendSingleMessage });
+    const connectedPeers = [VALIDATOR_KEY, testKeyPair3.publicKey];
+    const validatorConnectionManager = createValidatorConnectionManager({ sendSingleMessage, connectedPeers });
+    validatorConnectionManager.remove.callsFake(key => {
+        validatorConnectionManager.connectedPeers.returns(connectedPeers.filter(peer => peer !== key));
+    });
     const wallet = await createWallet(config);
     const orchestrator = new ValidatorMessageOrchestrator(validatorConnectionManager, { get: async () => null, isValidatorAddress: async () => true }, config, wallet);
     const message = createTransferMessage(config, wallet);
@@ -320,6 +327,10 @@ test('ValidatorMessageOrchestrator.send validation split: thrown validation erro
     t.is(result, true);
     t.is(sendSingleMessage.callCount, 2);
     t.is(validatorConnectionManager.remove.callCount, 1);
+    t.is(validatorConnectionManager.remove.firstCall.args[0], sendSingleMessage.firstCall.args[1]);
+    t.not(sendSingleMessage.secondCall.args[1], sendSingleMessage.firstCall.args[1]);
+    t.is(validatorConnectionManager.incrementSentCount.callCount, 1);
+    t.is(validatorConnectionManager.incrementSentCount.firstCall.args[0], sendSingleMessage.secondCall.args[1]);
 });
 
 test('ValidatorMessageOrchestrator.send validation split: non-OK result code stays in then and uses policy', async t => {

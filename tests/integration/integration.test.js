@@ -13,6 +13,7 @@
  */
 
 import { test } from 'brittle';
+import './addWriterRetry.test.js';
 import './validatorSelection.test.js';
 import './publicationProof.test.js';
 import sinon from 'sinon';

@@ -1,4 +1,4 @@
-import { test } from 'brittle';
+import test from '../../../helpers/registerTest.js';
 import b4a from 'b4a';
 import tracCryptoApi from 'trac-crypto-api';
 import { WalletProvider } from 'trac-wallet';

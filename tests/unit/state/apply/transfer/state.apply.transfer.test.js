@@ -404,9 +404,6 @@ new InvalidAddressValidationScenario({
 transferInvalidIncomingDataScenario();
 transferHandlerGuardScenarios();
 
-transferInvalidIncomingDataScenario();
-transferHandlerGuardScenarios();
-
 new OperationValidationScenarioBase({
     title: 'State.apply transfer rejects payloads when sender entry is missing',
     setupScenario: setupTransferScenario,

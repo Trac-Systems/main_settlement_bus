@@ -12,6 +12,8 @@ import { EpochCoordinationRound } from '../../../../src/core/consensus/services/
 import {
     createEpochAppenderSelector,
 } from '../../../../src/core/consensus/epochAppenderSelection/createEpochAppenderSelector.js';
+import { EpochAppenderSelectionErrorCode } from '../../../../src/core/consensus/epochAppenderSelection/EpochAppenderSelectionError.js';
+import { withSignedEpochView } from '../../../../src/core/consensus/epochAppenderSelection/epochAppenderSelectionLedgerReader.js';
 import { VDFServiceManager } from '../../../../src/core/consensus/services/VDFServiceManager.js';
 import { applyStateMessageFactory } from '../../../../src/messages/state/applyStateMessageFactory.js';
 import { encodeApplyOperation, encodeConsensusConfig } from '../../../../src/codecs/apply/applyOperationCodec.js';
@@ -203,41 +205,45 @@ export async function createConsensusNetwork(t, {
         await proposer.state.append(encodeApplyOperation(await build(factory, validity)));
     }
 
+    async function waitForIndexerChange(node, promoted) {
+        const expectedKeys = nodes.filter(peer => peer === node ? promoted : peer.promoted)
+            .map(peer => peer.state.writingKey.toString('hex')).sort().join(',');
+        const matches = indexers => indexers.map(({ key }) => key.toString('hex')).sort().join(',') === expectedKeys;
+        const change = promoted ? 'promotion' : 'removal';
+        await waitForReplication(`indexer ${node.id} ${change} signed on all nodes`, async () => {
+            if (node.state.isIndexer() !== promoted) return false;
+            for (const { state } of nodes) {
+                if (!matches(await state.getIndexersEntry())) return false;
+                if ((await state.getNodeEntry(node.wallet.address))?.isIndexer !== promoted) return false;
+
+                // During migration the live list and signed role can update before
+                // the signed system checkpoint used to select the epoch appender.
+                try {
+                    const signed = await withSignedEpochView(state.base, ({ system }) => matches(system.indexers));
+                    if (!signed) return false;
+                } catch (error) {
+                    if (error.code !== EpochAppenderSelectionErrorCode.SIGNED_CHECKPOINT_UNAVAILABLE) throw error;
+                    return false;
+                }
+            }
+            return true;
+        });
+        node.promoted = promoted;
+    }
+
     async function addIndexer(node) {
         if (node.promoted) throw new Error(`Node ${node.id} is already an indexer`);
         await appendAdmin((factory, validity) => factory.buildCompleteAddIndexerMessage(
             proposer.wallet.address, node.wallet.address, validity
         ));
-        const expectedKeys = nodes.filter(peer => peer.promoted || peer === node)
-            .map(peer => peer.state.writingKey.toString('hex')).sort();
-        await waitForReplication(`indexer ${node.id} visible on all nodes`, async () => {
-            for (const peer of nodes) {
-                const actual = (await peer.state.getIndexersEntry()).map(entry => entry.key.toString('hex')).sort();
-                if (actual.join(',') !== expectedKeys.join(',')) return false;
-                // The Autobase membership list can change before the role update is signed.
-                // Finish each promotion before submitting the next control operation.
-                if (!(await peer.state.getNodeEntry(node.wallet.address))?.isIndexer) return false;
-            }
-            return node.state.isIndexer();
-        });
-        node.promoted = true;
+        await waitForIndexerChange(node, true);
     }
 
     async function removeIndexer(node) {
         await appendAdmin((factory, validity) => factory.buildCompleteRemoveIndexerMessage(
             proposer.wallet.address, node.wallet.address, validity
         ));
-        const expectedKeys = nodes.filter(peer => peer.promoted && peer !== node)
-            .map(peer => peer.state.writingKey.toString('hex')).sort();
-        await waitForReplication(`indexer ${node.id} removal signed on all nodes`, async () => {
-            for (const peer of nodes) {
-                const actual = (await peer.state.getIndexersEntry()).map(entry => entry.key.toString('hex')).sort();
-                if (actual.join(',') !== expectedKeys.join(',')) return false;
-                if ((await peer.state.getNodeEntry(node.wallet.address))?.isIndexer) return false;
-            }
-            return !node.state.isIndexer();
-        });
-        node.promoted = false;
+        await waitForIndexerChange(node, false);
     }
 
     await appendAdmin((factory, validity) => factory.buildCompleteAddAdminMessage(

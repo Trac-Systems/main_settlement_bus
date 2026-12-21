@@ -1,53 +1,48 @@
 import b4a from 'b4a';
 import { OperationType } from '../../../../utils/constants.js';
 import tracCryptoApi from 'trac-crypto-api';
-import { createMessage, NULL_BUFFER, ZERO_WK } from '../../../../utils/buffer.js';
+import { createMessage, isBufferValid, NULL_BUFFER, ZERO_WK } from '../../../../utils/buffer.js';
 import addressUtils from '../../utils/address.js';
 import nodeEntryUtils from '../../utils/nodeEntry.js';
 import nodeRoleUtils from '../../utils/roles.js';
 import transactionUtils, { Status } from '../../utils/transaction.js';
 import { PERCENT_75, toBalance } from '../../utils/balance.js';
+import { putChange } from '../ApplyChanges.js';
 
 export const handleApplyTransferOperation = baseState => class extends baseState {
 
+    /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
     async _handleApplyTransferOperation(op, view, base, node, batch) {
         if (!this._stateValidationSchema.validateTransferOperation(op)) {
-            this._safeLogApply(OperationType.TRANSFER, "Contract schema validation failed.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Contract schema validation failed.");
+        }
         // if transaction is not complete, do not process it.
         if (!Object.hasOwn(op.tro, "vs") || !Object.hasOwn(op.tro, "va") || !Object.hasOwn(op.tro, "vn")) {
-            this._safeLogApply(OperationType.TRANSFER, "Operation is not complete.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Operation is not complete.");
+        }
         // for additional security, nonces should be different.
         if (b4a.equals(op.tro.in, op.tro.vn)) {
-            this._safeLogApply(OperationType.TRANSFER, "Nonces should not be the same.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Nonces should not be the same.");
+        }
         // addresses should be different.
         if (b4a.equals(op.address, op.tro.va)) {
-            this._safeLogApply(OperationType.TRANSFER, "Addresses should not be the same.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Addresses should not be the same.");
+        }
         // signatures should be different.
         if (b4a.equals(op.tro.is, op.tro.vs)) {
-            this._safeLogApply(OperationType.TRANSFER, "Signatures should not be the same.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Signatures should not be the same.");
+        }
 
         // validate requester signature
         const requesterAddressBuffer = op.address;
         const requesterAddressString = addressUtils.bufferToAddress(requesterAddressBuffer, this._config.addressPrefix);
         if (requesterAddressString === null) {
-            this._safeLogApply(OperationType.TRANSFER, "Requester address is invalid.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Requester address is invalid.");
+        }
 
         const requesterPublicKey = tracCryptoApi.address.decodeSafe(requesterAddressString);
         if (b4a.equals(requesterPublicKey, NULL_BUFFER)) {
-            this._safeLogApply(OperationType.TRANSFER, "Error while decoding requester public key.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Error while decoding requester public key.");
         }
 
         // recreate requester message
@@ -61,36 +56,31 @@ export const handleApplyTransferOperation = baseState => class extends baseState
         );
 
         if (requesterMessage.length === 0) {
-            this._safeLogApply(OperationType.TRANSFER, "Invalid requester message.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid requester message.");
+        }
 
         // ensure that tx is valid
         const regeneratedTxHash = await tracCryptoApi.hash.blake3Safe(requesterMessage);
         if (!b4a.equals(regeneratedTxHash, op.tro.tx)) {
-            this._safeLogApply(OperationType.TRANSFER, "Message hash does not match the tx_hash.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Message hash does not match the tx_hash.");
+        }
 
         const isRequesterSignatureValid = tracCryptoApi.signature.verify(op.tro.is, regeneratedTxHash, requesterPublicKey);
         if (!isRequesterSignatureValid) {
-            this._safeLogApply(OperationType.TRANSFER, "Failed to verify message signature.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to verify message signature.");
+        }
 
         // signature of the validator
         const validatorAddressBuffer = op.tro.va;
         const validatorAddressString = addressUtils.bufferToAddress(validatorAddressBuffer, this._config.addressPrefix);
         if (validatorAddressString === null) {
-            this._safeLogApply(OperationType.TRANSFER, "Validator address is invalid.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Validator address is invalid.");
+        }
 
         const validatorPublicKey = tracCryptoApi.address.decodeSafe(validatorAddressString);
         if (b4a.equals(validatorPublicKey, NULL_BUFFER)) {
-            this._safeLogApply(OperationType.TRANSFER, "Failed to decode validator public key.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to decode validator public key.");
+        }
 
         const validatorMessage = createMessage(
             this._config.networkId,
@@ -100,59 +90,51 @@ export const handleApplyTransferOperation = baseState => class extends baseState
         );
 
         if (validatorMessage.length === 0) {
-            this._safeLogApply(OperationType.TRANSFER, "Invalid validator message.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid validator message.");
+        }
 
         const validatorMessageHash = await tracCryptoApi.hash.blake3Safe(validatorMessage);
         const isValidatorSignatureValid = tracCryptoApi.signature.verify(op.tro.vs, validatorMessageHash, validatorPublicKey);
         if (!isValidatorSignatureValid) {
-            this._safeLogApply(OperationType.TRANSFER, "Failed to verify message signature.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to verify message signature.");
+        }
 
         // verify tx validity - prevent deferred execution attack
         const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
         if (indexersSequenceState === null) {
-            this._safeLogApply(OperationType.TRANSFER, "Indexer sequence state is invalid.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Indexer sequence state is invalid.");
+        }
 
         if (!b4a.equals(op.tro.txv, indexersSequenceState)) {
-            this._safeLogApply(OperationType.TRANSFER, "Transaction was not executed.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Transaction was not executed.");
+        }
 
         const validatorEntryBuffer = await this._getEntryApply(validatorAddressString, batch);
 
         // Validator consistency checks
         const isValidatorValid = await this._isValidatorValidApply(validatorEntryBuffer, node, op);
         if (!isValidatorValid) {
-            this._safeLogApply(OperationType.TRANSFER, "Validator consistency check failed.", node.from.key)
-            return Status.FAILURE;
+            return this._failApply("Validator consistency check failed.");
         }
 
         // anti-replay attack
         const hashHexString = op.tro.tx.toString('hex');
         const opEntry = await this._getEntryApply(hashHexString, batch);
         if (opEntry !== null) {
-            this._safeLogApply(OperationType.TRANSFER, "Operation has already been applied.", node.from.key)
-            return Status.IGNORE;
-        };
+            return this._ignoreApply("Operation has already been applied.");
+        }
 
         // Check if recipient address is valid.
         const recipientAddressBuffer = op.tro.to;
         const recipientAddressString = addressUtils.bufferToAddress(recipientAddressBuffer, this._config.addressPrefix);
         if (recipientAddressString === null) {
-            this._safeLogApply(OperationType.TRANSFER, "Invalid recipient address.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Invalid recipient address.");
+        }
 
         const recipientPublicKey = tracCryptoApi.address.decodeSafe(recipientAddressString);
         if (b4a.equals(recipientPublicKey, NULL_BUFFER)) {
-            this._safeLogApply(OperationType.TRANSFER, "Failed to decode recipient public key.", node.from.key)
-            return Status.FAILURE;
-        };
+            return this._failApply("Failed to decode recipient public key.");
+        }
 
         const isSelfTransfer = b4a.equals(requesterAddressBuffer, recipientAddressBuffer);
         const isRecipientValidator = b4a.equals(recipientAddressBuffer, validatorAddressBuffer);
@@ -171,47 +153,38 @@ export const handleApplyTransferOperation = baseState => class extends baseState
         );
 
         if (transferResult === null) {
-            this._safeLogApply(OperationType.TRANSFER, "Invalid transfer result.", node.from.key);
-            return Status.FAILURE;
+            return this._failApply("Invalid transfer result.");
         }
 
-        if (transferResult === Status.IGNORE) {
-            this._safeLogApply(OperationType.TRANSFER, "Transfer operation skipped.", node.from.key);
-            return Status.IGNORE;
-        };
+        if (transferResult.status === Status.IGNORE) {
+            return transferResult;
+        }
 
-        if (transferResult.senderEntry === null) {
-            this._safeLogApply(OperationType.TRANSFER, "Invalid sender entry.", node.from.key)
-            return Status.FAILURE;
-        };
+        const { senderEntry, validatorEntry, recipientEntry } = transferResult;
+        if (!isBufferValid(senderEntry, nodeEntryUtils.NODE_ENTRY_SIZE)) {
+            return this._failApply("Invalid sender entry.");
+        }
 
-        if (transferResult.validatorEntry === null) {
-            this._safeLogApply(OperationType.TRANSFER, "Invalid validator entry.", node.from.key)
-            return Status.FAILURE;
-        };
+        if (!isBufferValid(validatorEntry, nodeEntryUtils.NODE_ENTRY_SIZE)) {
+            return this._failApply("Invalid validator entry.");
+        }
 
+        // Preserve the original Hyperbee write order, including repeated keys, for replay.
+        const changes = [];
         if (!isSelfTransfer) {
-            if (transferResult.recipientEntry === null) {
-                this._safeLogApply(OperationType.TRANSFER, "Invalid recipient entry.", node.from.key)
-                return Status.FAILURE;
-            };
-
-            await batch.put(recipientAddressString, transferResult.recipientEntry);
+            if (!isBufferValid(recipientEntry, nodeEntryUtils.NODE_ENTRY_SIZE)) {
+                return this._failApply("Invalid recipient entry.");
+            }
+            changes.push(putChange(recipientAddressString, recipientEntry));
         }
 
-        await batch.put(requesterAddressString, transferResult.senderEntry);
-        await batch.put(validatorAddressString, transferResult.validatorEntry);
-
-        if (!isSelfTransfer && !isRecipientValidator && transferResult.recipientEntry !== null) {
-            await batch.put(recipientAddressString, transferResult.recipientEntry);
+        changes.push(putChange(requesterAddressString, senderEntry));
+        changes.push(putChange(validatorAddressString, validatorEntry));
+        if (!isSelfTransfer && !isRecipientValidator) {
+            changes.push(putChange(recipientAddressString, recipientEntry));
         }
-
-        await batch.put(hashHexString, node.value);
-
-        if (this._config.enableTxApplyLogs) {
-            console.info(`Transfer operation: ${hashHexString} has been appended.`);
-        }
-        return Status.SUCCESS;
+        changes.push(putChange(hashHexString, node.value));
+        return this._successApply(changes, `Transfer operation: ${hashHexString} has been appended.`);
     }
 
     async _transfer(senderAddressString, recipientAddressString, validatorAddressString, validatorEntryBuffer, transferAmountBuffer, feeAmountBuffer, isSelfTransfer, isRecipientValidator, batch, node) {
@@ -263,7 +236,7 @@ export const handleApplyTransferOperation = baseState => class extends baseState
 
         if (!senderBalance.greaterThanOrEquals(totalDeductedAmount)) {
             this._safeLogApply(OperationType.TRANSFER, "Insufficient sender balance.", node.from.key)
-            return Status.IGNORE;
+            return this._ignoreApply("Transfer operation skipped.");
         }
 
         const newSenderBalance = senderBalance.sub(totalDeductedAmount);

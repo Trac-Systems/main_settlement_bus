@@ -9,10 +9,15 @@ async function runStateTests() {
     await import('./balanceInitialization/state.apply.balanceInitialization.test.js');
     await import('./disableInitialization/state.apply.disableInitialization.test.js');
     await import('./appendWhitelist/state.apply.appendWhitelist.test.js');
+    await import('./appendWhitelist/state.apply.appendWhitelist.atomic.test.js');
+    await import('./state.apply.failureSafety.test.js');
+    await import('./state.apply.preparedOperations.test.js');
     await import('./addWriter/state.apply.addWriter.test.js');
     await import('./removeWriter/state.apply.removeWriter.test.js');
     await import('./addIndexer/state.apply.addIndexer.test.js');
     await import('./removeIndexer/state.apply.removeIndexer.test.js');
+    await import('./state.apply.indexerChanges.test.js');
+    await import('./state.apply.validatorPenalty.test.js');
     await import('./banValidator/state.apply.banValidator.test.js');
     await import('./bootstrapDeployment/state.apply.bootstrapDeployment.test.js')
     await import('./txOperation/state.apply.txOperation.test.js');
@@ -34,4 +39,4 @@ async function runStateTests() {
     test.resume();
 }
 
-runStateTests();
+await runStateTests();

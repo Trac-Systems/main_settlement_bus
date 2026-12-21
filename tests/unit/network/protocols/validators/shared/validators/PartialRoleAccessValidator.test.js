@@ -48,6 +48,28 @@ test('PartialRoleAccessValidator.validate accepts add-writer, remove-writer, and
     t.pass('admin recovery happy path');
 });
 
+test('PartialRoleAccessValidator.validate requires the writer transition to be valid in both views', async t => {
+    const { requester, validator } = await getWalletSet();
+    for (const [type, code] of [
+        [OperationType.ADD_WRITER, NetworkResultCode.RESULT_CODE_ROLE_NODE_ALREADY_WRITER],
+        [OperationType.REMOVE_WRITER, NetworkResultCode.RESULT_CODE_ROLE_NODE_NOT_WRITER]
+    ]) {
+        const payload = await buildRoleAccessPayload(type, requester);
+        const entry = isWriter => createNodeEntry({ wk: payload.rao.iw, isWriter });
+        for (const signedWriter of [false, true]) {
+            const state = createState({
+                signedEntries: new Map([[requester.address, entry(signedWriter)]]),
+                unsignedEntries: new Map([[requester.address, entry(!signedWriter)]])
+            });
+            await expectSharedValidatorError(
+                t,
+                () => new PartialRoleAccessValidator(state, validator.address, config).validate(payload),
+                code
+            );
+        }
+    }
+});
+
 test('PartialRoleAccessValidator.validate enforces add-writer state rules and exact balance boundary', async t => {
     const { requester, validator, alternate } = await getWalletSet();
     const payload = await buildRoleAccessPayload(OperationType.ADD_WRITER, requester);

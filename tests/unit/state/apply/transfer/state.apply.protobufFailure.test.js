@@ -57,9 +57,9 @@ test('State.apply gives a decoder exception and a contract failure the same pena
     };
     const penalty = validatorPeer.state._validatorPenaltyApply;
     const penalties = [];
-    validatorPeer.state._validatorPenaltyApply = function (writer, batch, base, count) {
+    validatorPeer.state._validatorPenaltyApply = function (writer, batch, base, count, ...args) {
         penalties.push({ writer, count });
-        return penalty.call(this, writer, batch, base, count);
+        return penalty.call(this, writer, batch, base, count, ...args);
     };
     try {
         await validatorPeer.base.append([rejected, accepted]);
@@ -82,9 +82,9 @@ test('State.apply gives a decoder exception and a contract failure the same pena
     const handleTransfer = reference.state._handleApplyTransferOperation;
     const referenceDecisions = [];
     reference.state._handleApplyTransferOperation = async function (op, ...args) {
-        const status = await handleTransfer.call(this, op, ...args);
-        if (b4a.equals(op.tro.tx, rejectedId)) referenceDecisions.push(status);
-        return status;
+        const result = await handleTransfer.call(this, op, ...args);
+        if (b4a.equals(op.tro.tx, rejectedId)) referenceDecisions.push(result.status);
+        return result;
     };
     try {
         await context.sync();

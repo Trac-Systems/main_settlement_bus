@@ -1,10 +1,12 @@
 import Autobase from "autobase";
 import b4a from "b4a";
 import Hypercore from 'hypercore';
+import tracCryptoApi from "trac-crypto-api";
 import V1BaseOperation from "./V1BaseOperation.js";
 import {unsafeDecodeApplyOperation} from "../../../../../../codecs/apply/applyOperationCodec.js";
 import {isDeepEqualApplyPayload} from "../../../../../../utils/deepEqualApplyPayload.js";
 import {addressToBuffer, bufferToAddress} from "../../../../../state/utils/address.js";
+import {createValidatorSigningMessage, operationToPayload} from "../../../../../../utils/applyOperations.js";
 import {publicKeyToAddress} from "../../../../../../utils/helpers.js";
 import StateValidationSchema from "../../../../../state/validators/StateValidationSchema.js";
 import {OperationType, NetworkResultCode} from "../../../../../../utils/constants.js";
@@ -67,6 +69,7 @@ class V1BroadcastTransactionResponse extends V1BaseOperation {
                 writerKeyFromManifest,
                 validatorAddressCorrelatedWithManifest,
             );
+            await this.validateValidatorCompletion(validatorDecodedTx, connection.remotePublicKey);
         }
 
         return true;
@@ -232,6 +235,44 @@ class V1BroadcastTransactionResponse extends V1BaseOperation {
             throw new V1ProtocolError(
                 NetworkResultCode.RESULT_CODE_VALIDATOR_WRITER_KEY_MISMATCH,
                 `Writer key from manifest (${b4a.toString(writerKeyFromManifest, "hex")}) does not match writer key in state for validator address derived from connection public key (${validatorAddressFromConnection}).`
+            );
+        }
+    }
+
+    async validateValidatorCompletion(validatorDecodedTx, validatorPublicKey) {
+        const {type, address} = validatorDecodedTx;
+        const operation = validatorDecodedTx[operationToPayload(type)];
+        if (b4a.equals(address, operation.va)) {
+            throw new V1ProtocolError(
+                NetworkResultCode.RESULT_CODE_SELF_VALIDATION_FORBIDDEN,
+                'Requester and validator addresses must differ.'
+            );
+        }
+        if (b4a.equals(operation.in, operation.vn)) {
+            throw new V1ProtocolError(
+                NetworkResultCode.RESULT_CODE_TX_INVALID_PAYLOAD,
+                'Requester and validator nonces must differ.'
+            );
+        }
+        if (b4a.equals(operation.is, operation.vs)) {
+            throw new V1ProtocolError(
+                NetworkResultCode.RESULT_CODE_TX_INVALID_PAYLOAD,
+                'Requester and validator signatures must differ.'
+            );
+        }
+
+        // The proof binds the published bytes to the writer. Check the signature inside those bytes too.
+        const message = createValidatorSigningMessage(
+            this.#config.networkId,
+            operation.tx,
+            operation.vn,
+            type
+        );
+        const hash = await tracCryptoApi.hash.blake3(message);
+        if (!tracCryptoApi.signature.verify(operation.vs, hash, validatorPublicKey)) {
+            throw new V1ProtocolError(
+                NetworkResultCode.RESULT_CODE_TX_SIGNATURE_INVALID,
+                'Invalid validator signature in the published transaction.'
             );
         }
     }

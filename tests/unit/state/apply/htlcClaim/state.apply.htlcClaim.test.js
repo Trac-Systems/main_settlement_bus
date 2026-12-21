@@ -15,6 +15,7 @@ import {bigIntToBuffer, createMessage, uint64ToBuffer, ZERO_WK} from '../../../.
 import nodeRoleUtils from '../../../../../src/core/state/utils/roles.js';
 import {deriveIndexerSequenceState, eventFlush} from '../../../../helpers/autobaseTestHelpers.js';
 import {config} from '../../../../helpers/config.js';
+import {assertPreparedWrites} from '../common/prepareOperation.js';
 import {applyWithEntryOverrides} from '../setGenesisEpoch/setGenesisEpochScenarioHelpers.js';
 import {initializeBalances, whitelistAddress} from '../common/commonScenarioHelper.js';
 import {promotePeerToWriter} from '../addWriter/addWriterScenarioHelpers.js';
@@ -70,6 +71,10 @@ test('State.apply HTLC_CLAIM lets a third party settle to stored recipients and 
     const makerBefore = await readNodeEntry(validatorPeer.base, makerPeer.wallet.address);
     t.is(await readNodeEntry(validatorPeer.base, submitterPeer.wallet.address), null, 'submitter has no account');
 
+    const {hco} = safeDecodeApplyOperation(claimPayload);
+    await assertPreparedWrites(t, validatorPeer, claimPayload, [
+        claimantPeer.wallet.address, makerPeer.wallet.address, EntryType.HTLC_ESCROW + hco.li.toString('hex'), hco.tx.toString('hex')
+    ]);
     await appendHtlcLock(context, claimPayload);
 
     const claimantAfter = await readNodeEntry(validatorPeer.base, claimantPeer.wallet.address);
