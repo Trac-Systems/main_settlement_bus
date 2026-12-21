@@ -749,17 +749,16 @@ export class EpochCoordinationRound {
             return;
         }
         this.#logger.error(`[EpochCoordinationRound] append outcome unresolved: ${error.message}`);
-        const activeReservation = this.#appenderSelector.activeReservation;
+        let activeReservation = this.#appenderSelector.activeReservation;
         if (activeReservation?.phase === EpochAppenderSelectionPhase.HELD) {
-            // Without the durable marker no append could have started, so cancellation is safe.
-            const released = await this.#appenderSelector.cancel(selectionRequest.requestId);
-            if (released && this.#isRoundActive() && this.#selectionRequest === selectionRequest) {
-                this.#selectionRequest = null;
-                await epochStateMachine.send(EPOCH_EVENTS.APPEND_REJECTED);
-            }
-            return;
+            await this.#appenderSelector.cancel(selectionRequest.requestId);
+            if (!this.#isRoundActive() || this.#selectionRequest !== selectionRequest) return;
+
+            // A queued peer grant can clear HELD before cancel runs, leaving no outcome to poll.
+            activeReservation = this.#appenderSelector.activeReservation;
         }
         if (!activeReservation && !this.#appenderSelector.getRecordedAppendOutcome(selectionRequest.requestId)) {
+            clearTimeout(this.#appendOutcomeTimer);
             this.#selectionRequest = null;
             await epochStateMachine.send(EPOCH_EVENTS.APPEND_REJECTED);
         }
