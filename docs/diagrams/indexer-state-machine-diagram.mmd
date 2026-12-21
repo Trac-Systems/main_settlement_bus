@@ -78,25 +78,29 @@ flowchart TB
               Broadcast["SEND PROPOSAL<br/>TO INDEXERS"]
               CollectApprovals["COLLECT APPROVALS"]
               BuildSetEpoch["BUILD SET_EPOCH"]
+              WaitForAppendReplies["WAIT FOR APPEND REPLIES<br/>Elect the appender"]
               RefreshBeforeAppend["REFRESH SIGNED STATE<br/>Immediately before append"]
-              NextEpochSigned{"Target epoch already<br/>in signed state?"}
               SubmitSetEpoch["APPEND SET_EPOCH"]
-              SendAppendSignal["SEND APPEND SIGNAL"]
+              WaitForAppendOutcome["WAIT FOR APPEND OUTCOME"]
 
               BuildProposal --> QuorumDecision
 
-              QuorumDecision -- "n = 1 or 2; proposer vote meets quorum" --> BuildSetEpoch
+              QuorumDecision -- "n = 1 or 2" --> BuildSetEpoch
               QuorumDecision -- "n >= 3" --> Broadcast
 
               Broadcast --> CollectApprovals
-              CollectApprovals -->|"Valid unique committee approval; below quorum"| CollectApprovals
-              CollectApprovals -->|"Quorum reached, including proposer vote"| BuildSetEpoch
+              CollectApprovals -->|"More approvals needed"| CollectApprovals
+              CollectApprovals -->|"Proof quorum reached"| BuildSetEpoch
 
-              BuildSetEpoch --> RefreshBeforeAppend
-              RefreshBeforeAppend --> NextEpochSigned
-              NextEpochSigned -- "No" --> SubmitSetEpoch
-              NextEpochSigned -- "Yes" --> ReloadContext
-              SubmitSetEpoch -->|"Append accepted"| SendAppendSignal
+              BuildSetEpoch --> WaitForAppendReplies
+              WaitForAppendReplies -->|"Appender selected"| RefreshBeforeAppend
+              WaitForAppendReplies -->|"Target epoch already signed"| ReloadContext
+              RefreshBeforeAppend -->|"Signed context changed"| ReloadContext
+              RefreshBeforeAppend -->|"Proof signer set changed"| QuorumDecision
+              RefreshBeforeAppend -->|"Target absent and context matches"| SubmitSetEpoch
+              SubmitSetEpoch -->|"Target epoch already signed"| ReloadContext
+              SubmitSetEpoch -->|"Append started"| WaitForAppendOutcome
+              WaitForAppendOutcome -->|"Target epoch signed"| ReloadContext
           end
 
           %% ---------------- RECOVERY PATH ----------------
@@ -107,8 +111,8 @@ flowchart TB
               RetryBackoff["BACKOFF<br/>Wait before retrying local proposal"]
 
               RetryBackoff -->|"Backoff elapsed"| RefreshState
-              RefreshState -->|"Epoch unchanged; no local proof ready"| ProposalListening
-              RefreshState -->|"Epoch unchanged; local proof ready"| BuildProposal
+              RefreshState -->|"Same epoch without a local proof"| VdfInitialize
+              RefreshState -->|"Same epoch with a local proof"| BuildProposal
           end
 
           ProposalListening -->|"PROOF_PROPOSAL received"| ValidateInbound
@@ -117,11 +121,10 @@ flowchart TB
           RejectOld -->|"Send signed EPOCH_INVALID response"| ProposalListening
           RejectFuture -->|"Send signed EPOCH_INVALID response"| ProposalListening
 
-          CollectApprovals -->|"Peer reports epoch mismatch"| RefreshState
-          CollectApprovals -->|"Timeout, disconnect or no quorum"| RetryBackoff
-
-          SubmitSetEpoch -->|"Append failed"| RetryBackoff
-          SendAppendSignal -->|"Signal sent"| RetryBackoff
+          CollectApprovals -->|"Approval timeout or proof quorum impossible"| RetryBackoff
+          WaitForAppendReplies -->|"Majority impossible or election timed out"| RetryBackoff
+          SubmitSetEpoch -->|"Append rejected"| RetryBackoff
+          WaitForAppendOutcome -->|"Append rejected or selection expired"| RetryBackoff
       end
 
       VdfProofReady -.->|"LOCAL_PROOF_READY"| BuildProposal
@@ -139,11 +142,14 @@ flowchart TB
       %% =========================================================
       %% PROTOCOL RULES
       %% =========================================================
-      QuorumRules["QUORUM RULES<br/>effectiveQuorum(n) = 1 for n = 1 or 2<br/>effectiveQuorum(n) = floor(n / 2) + 1 for n >= 3<br/>The proposer's ProofProposal signature is quorum vote 1<br/>External ProofProposalApproval entries required = effectiveQuorum(n) - 1<br/>Count only unique approvals from the full current committee, not connected peers"]
+      QuorumRules["PROOF SIGNATURES<br/>Count each indexer once, including the proposer.<br/>For n = 1 or 2, one signature is enough.<br/>For n >= 3, require floor(n / 2) + 1 signatures.<br/>Use the full committee size for n."]
       QuorumDecision -.-> QuorumRules
 
-      ProposalRules["PROPOSAL HANDLING RULES<br/>Keep verifying and approving every valid next-epoch ProofProposal<br/>Do not rank, lock, or select competing proposals<br/>Before APPEND SET_EPOCH, re-check the target epoch in signed state<br/>If absent, append SET_EPOCH and send the append signal"]
-      SendAppendSignal -.-> ProposalRules
+      ProposalRules["PROPOSAL HANDLING<br/>Keep verifying and approving valid next-epoch proposals<br/>while the appender election runs."]
+      ProposalListening -.-> ProposalRules
+
+      AppenderRules["APPENDER VOTES<br/>A majority of the signed indexers elects the appender.<br/>Count the local vote and one matching grant per peer.<br/>A higher-term reply counts as one refusal.<br/>Keep waiting while a majority is possible.<br/>With two indexers, only silence allows a solo append after timeout."]
+      WaitForAppendReplies -.-> AppenderRules
 
       %% =========================================================
       %% LEGEND
@@ -173,8 +179,8 @@ flowchart TB
       classDef decision fill:#eff6ff,stroke:#1d4ed8,stroke-width:1.5px,color:#172554;
       classDef note fill:#f8fafc,stroke:#64748b,stroke-dasharray:5 5,color:#334155;
 
-      class Inactive,WaitGenesis,RetryBackoff wait;
-      class VdfProofReady,BuildSetEpoch,SendAppendSignal success;
+      class Inactive,WaitGenesis,WaitForAppendReplies,WaitForAppendOutcome,RetryBackoff wait;
+      class VdfProofReady,BuildSetEpoch success;
       class RejectInvalid,RejectOld,RejectFuture error;
-      class IsIndexer,HasGenesis,QuorumDecision,NextEpochSigned decision;
-      class QuorumRules,ProposalRules,ContextChanged,StopEvent note;
+      class IsIndexer,HasGenesis,QuorumDecision decision;
+      class QuorumRules,AppenderRules,ContextChanged,StopEvent note;

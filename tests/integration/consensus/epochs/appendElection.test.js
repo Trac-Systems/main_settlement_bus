@@ -1,8 +1,60 @@
 import test from 'brittle';
 import sinon from 'sinon';
+import b4a from 'b4a';
+import { EpochAppenderVoteStatus } from '../../../../src/core/consensus/epochAppenderSelection/epochAppenderSelectionState.js';
+import { EPOCH_STATES, EpochStateMachine } from '../../../../src/core/consensus/services/EpochStateMachine.js';
 import { CustomEventType } from '../../../../src/utils/constants.js';
 import { createConsensusNetwork, waitFor } from '../helpers/consensusNetwork.js';
 import { assertSignedEpoch } from '../helpers/epochAssertions.js';
+
+test('the indexer waits for a majority after a higher-term refusal and appends in the same round', async t => {
+    const network = await createConsensusNetwork(t, { indexerCount: 3, nodeCount: 3 });
+    const [candidate, ahead, voter] = network.nodes;
+
+    // Two withdrawn local attempts leave this peer with a real saved vote in term two.
+    const context = await ahead.state.getEpochAppenderSelectionContext();
+    for (let i = 0; i < 2; i++) {
+        const request = await ahead.appenderSelector.createSelectionRequest(context, b4a.from('previous attempt'));
+        await ahead.appenderSelector.cancel(request.requestId);
+    }
+
+    // Deliver the signed refusal before the remaining voter can grant the request.
+    const grant = network.deferred();
+    const handle = voter.appenderSelector.handleSelectionRequest.bind(voter.appenderSelector);
+    voter.appenderSelector.handleSelectionRequest = async (...args) => {
+        await grant.promise;
+        return handle(...args);
+    };
+    const entered = sinon.spy(EpochStateMachine.prototype, 'enter');
+    t.teardown(() => entered.restore());
+    const replies = sinon.spy(candidate.appenderSelector, 'handleSelectionReply');
+    const elections = sinon.spy(candidate.appenderSelector, 'createSelectionRequest');
+    const writes = sinon.spy(candidate.state, 'appendEpoch');
+    const round = network.startRound();
+    await waitFor('first appender vote', () => replies.called);
+    const refusal = replies.firstCall.args[0];
+    t.is(refusal.voteStatus, EpochAppenderVoteStatus.STALE);
+    t.ok(refusal.vote.logicalCounter > refusal.logicalCounter);
+    t.is(await replies.firstCall.returnValue, false);
+    const machine = entered.firstCall.thisValue;
+    t.is(machine.state, EPOCH_STATES.WAIT_FOR_APPEND_REPLIES);
+    t.is(candidate.appenderSelector.activeReservation?.request.requestId, refusal.requestId);
+    t.is(writes.callCount, 0, 'the local vote alone cannot authorize an append');
+
+    const states = [];
+    machine.on('*', ({ next }) => states.push(next));
+    grant.resolve();
+    await assertSignedEpoch(t, network);
+    await waitFor('the indexer to finish the round', () => round.completed);
+    t.alike(states, [
+        EPOCH_STATES.REFRESH_SIGNED_STATE_BEFORE_APPEND,
+        EPOCH_STATES.APPEND_SET_EPOCH,
+        EPOCH_STATES.WAIT_FOR_APPEND_OUTCOME,
+        EPOCH_STATES.RELOAD_SIGNED_CONTEXT,
+    ]);
+    t.is(elections.callCount, 1, 'the original election reached quorum');
+    t.is(writes.callCount, 1);
+});
 
 test('two of three indexers keep committing epochs while the third is offline and then reconnects', async t => {
     const network = await createConsensusNetwork(t, {

@@ -157,6 +157,61 @@ test('a responsive peer denying a two-member election never triggers a solo fall
     t.absent(f.nodes[0].activeReservation);
 });
 
+async function requestInSecondTerm(f, peer) {
+    const first = await f.request(peer);
+    await f.nodes[peer].cancel(first.requestId);
+    return f.request(peer);
+}
+
+test('a higher-term reply preserves the local vote and grants already collected', async t => {
+    const f = cluster(t, 5);
+    const newer = await requestInSecondTerm(f, 1);
+    const request = await f.request(0);
+    await f.deliver(request, 2, 0);
+
+    const refusal = await f.deliver(request, 1, 0);
+    t.is(refusal.voteStatus, EpochAppenderVoteStatus.STALE);
+    t.is(f.stored.get(0).clock, newer.logicalCounter, 'the clock advances for future elections');
+    t.is(f.stored.get(0).vote.request.requestId, request.requestId);
+    t.is(f.nodes[0].activeReservation?.phase, 'REQUESTING', 'the refusal contributes no vote');
+
+    await f.deliver(request, 3, 0);
+    t.is(f.nodes[0].activeReservation?.phase, 'HELD', 'the two grants and local vote form a majority');
+});
+
+test('granting a vote for the next signed context still supersedes a pending election', async t => {
+    const f = cluster(t, 3, { clock: true });
+    const newer = await requestInSecondTerm(f, 1);
+    f.disconnected.add(2);
+    const request = await f.request(0);
+    const waiting = f.nodes[0].waitForAppenderSelection(request).catch(error => error);
+    await f.timer.tickAsync(0);
+    t.is(f.nodes[0].activeReservation?.phase, 'REQUESTING', 'one refusal leaves time for another vote');
+
+    await f.nodes[1].cancel(newer.requestId);
+    f.snapshot.targetEpoch = (BigInt(request.targetEpoch) + 1n).toString();
+    f.snapshot.parentHash = key(500);
+    const next = await f.request(1);
+    t.is((await f.deliver(next, 0)).voteStatus, EpochAppenderVoteStatus.GRANTED);
+    t.is((await waiting)?.code, EpochAppenderSelectionErrorCode.ELECTION_SUPERSEDED);
+    t.absent(f.nodes[0].activeReservation);
+    t.is(f.stored.get(0).vote.request.requestId, next.requestId);
+});
+
+for (const count of [2, 3]) {
+    test(`higher-term refusals end a ${count}-member election when a majority is impossible`, async t => {
+        const f = cluster(t, count, { clock: true });
+        for (let peer = 1; peer < count; peer++) await requestInSecondTerm(f, peer);
+        const request = await f.request(0);
+        const waiting = f.nodes[0].waitForAppenderSelection(request).catch(error => error);
+        await f.timer.tickAsync(1000);
+        t.is((await waiting)?.code, EpochAppenderSelectionErrorCode.REPLIES_INCOMPLETE);
+        t.absent(f.nodes[0].activeReservation);
+        const retry = await f.request(0);
+        t.ok(retry.logicalCounter > f.stored.get(1).clock, 'the next election starts above the observed term');
+    });
+}
+
 test('a split election retries in a higher term and can then reach a majority', async t => {
     const f = cluster(t, 3, { clock: true });
     const requests = await Promise.all(f.nodes.map((_node, index) => f.request(index)));
