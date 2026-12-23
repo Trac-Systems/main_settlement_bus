@@ -175,19 +175,10 @@ export const handleApplyRemoveIndexerOperation = baseState => class extends base
             return this._failApply("Failed to update requester node.");
         }
 
-        // Read the counter before changing Autobase membership. Keep the write order for replay.
-        const writersIndex = await this._updateWritersIndex(batch);
-        if (writersIndex === null) {
-            return this._failApply("Cannot increment the writer count.");
-        }
-        const { length, incrementedLength } = writersIndex;
-
         /** @type {import('../ApplyChanges.js').ApplyChange[]} */
         const changes = [
             { type: ChangeType.REMOVE_WRITER, key: decodedNodeEntry.wk },
             { type: ChangeType.ADD_WRITER, key: decodedNodeEntry.wk, isIndexer: false },
-            putChange(EntryType.WRITERS_INDEX + length, toRemoveAddressBuffer),
-            putChange(EntryType.WRITERS_LENGTH, incrementedLength),
             putChange(toRemoveAddressString, updatedNodeEntry),
             putChange(requesterAddressString, updatedAdminNodeEntry),
             putChange(txHashHexString, node.value),

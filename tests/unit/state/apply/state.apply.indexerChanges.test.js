@@ -9,7 +9,7 @@ import { $TNK } from '../../../../src/core/state/utils/balance.js';
 import nodeEntryUtils from '../../../../src/core/state/utils/nodeEntry.js';
 import { Status } from '../../../../src/core/state/utils/transaction.js';
 import { createMessage } from '../../../../src/utils/buffer.js';
-import { CustomEventType, EntryType } from '../../../../src/utils/constants.js';
+import { CustomEventType } from '../../../../src/utils/constants.js';
 import { buildAddAdminRequesterPayload } from './addAdmin/addAdminScenarioHelpers.js';
 import { initializeBalances, whitelistAddress } from './common/commonScenarioHelper.js';
 import { buildAddWriterPayload } from './addWriter/addWriterScenarioHelpers.js';
@@ -61,7 +61,6 @@ test('ADD_INDEXER and REMOVE_INDEXER prepare ordered changes and publish the rol
         const eventType = promote ? CustomEventType.IS_INDEXER : CustomEventType.IS_NON_INDEXER;
         const before = base.view.core.length;
         const eventCount = events.length;
-        const writersLength = (await base.view.get(EntryType.WRITERS_LENGTH)).value.readUInt32BE();
         const handler = state._getApplyOperationHandler(op.type);
         const readOnly = { get: key => base.view.get(key) };
         const result = await handler(op, readOnly, { system: base.system }, node, readOnly);
@@ -72,7 +71,6 @@ test('ADD_INDEXER and REMOVE_INDEXER prepare ordered changes and publish the rol
         ]);
         const writes = result.changes.slice(2, -1);
         const keys = [peer.wallet.address, wallet.address, tx];
-        if (!promote) keys.unshift(EntryType.WRITERS_INDEX + writersLength, EntryType.WRITERS_LENGTH);
         t.ok(writes.every(change => change.type === ChangeType.PUT));
         t.alike(writes.map(change => change.key), keys);
         t.alike(writes.at(-1), putChange(tx, payload));
@@ -91,7 +89,13 @@ test('ADD_INDEXER and REMOVE_INDEXER prepare ordered changes and publish the rol
         const length = before + keys.length;
         t.is(base.view.core.length, length);
         t.is((await base.system.get(key)).isIndexer, promote);
-        t.is(nodeEntryUtils.decode((await base.view.get(peer.wallet.address)).value).isIndexer, promote);
+        t.is(await state.getActiveWriterCount(true), promote ? 0 : 1, 'active count follows the non-admin writer role');
+        t.is(await state.getWriterLength(), null, 'the legacy writer counter stays absent');
+        t.is(await state.getWriterIndex(0), null, 'the legacy writer index stays absent');
+        const entry = nodeEntryUtils.decode((await base.view.get(peer.wallet.address)).value);
+        t.is(entry.isIndexer, promote);
+        t.alike(entry.wk, key, 'role changes preserve the writing key');
+        t.alike(await state.getRegisteredWriterKey(key.toString('hex')), b4a.from(peer.wallet.address), 'the key still maps to its owner');
         t.alike(await peer.base.view.core.treeHash(), await base.view.core.treeHash());
         t.alike(await peer.base.system.core.treeHash(), await base.system.core.treeHash());
         t.is(events.length, eventCount + 1, 'one event for the signed role change');
@@ -116,7 +120,7 @@ test('An indexer change updates txv for subsequent operations in the same batch'
     await state.append([add, stale, remove]);
     await context.sync();
 
-    t.is(base.view.core.length - before, 8, 'only the promotion and valid demotion write to the view');
+    t.is(base.view.core.length - before, 6, 'only the promotion and valid demotion write to the view');
     for (const payload of [add, remove]) {
         const tx = safeDecodeApplyOperation(payload).aco.tx.toString('hex');
         t.alike((await base.view.get(tx)).value, payload);
@@ -153,7 +157,6 @@ test('REMOVE_INDEXER rejects an admin removing its own role with two active inde
 
     const before = await base.view.core.treeHash();
     const admin = (await base.view.get(wallet.address)).value;
-    const writers = (await base.view.get(EntryType.WRITERS_LENGTH)).value;
     const events = [];
     state.on(CustomEventType.IS_NON_INDEXER, key => events.push(key));
     await state.append(value);
@@ -163,7 +166,6 @@ test('REMOVE_INDEXER rejects an admin removing its own role with two active inde
         t.is(replica.system.indexers.length, 2);
         t.ok((await replica.system.get(base.local.key)).isIndexer, 'admin remains an Autobase indexer');
         t.alike((await replica.view.get(wallet.address)).value, admin, 'admin role and balance are unchanged');
-        t.alike((await replica.view.get(EntryType.WRITERS_LENGTH)).value, writers);
         t.is(await replica.view.get(op.aco.tx.toString('hex')), null, 'no transaction receipt');
         t.alike(await replica.view.core.treeHash(), before);
     }

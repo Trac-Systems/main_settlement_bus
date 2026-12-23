@@ -45,7 +45,6 @@ export async function setupRemoveIndexerScenario(t, options = {}) {
 
     const indexerEntryBeforeRemoval = await adminPeer.base.view.get(indexerPeer.wallet.address);
     const adminEntryBeforeRemoval = await adminPeer.base.view.get(adminPeer.wallet.address);
-    const writersLengthBeforeRemoval = await readWritersLength(adminPeer.base);
 
     context.removeIndexerScenario = {
         ...(context.removeIndexerScenario ?? {}),
@@ -55,8 +54,7 @@ export async function setupRemoveIndexerScenario(t, options = {}) {
             : null,
         adminEntryBeforeRemoval: adminEntryBeforeRemoval
             ? { value: b4a.from(adminEntryBeforeRemoval.value) }
-            : null,
-        writersLengthBeforeRemoval
+            : null
     };
 
     return context;
@@ -173,7 +171,6 @@ export async function assertRemoveIndexerSuccessState(
         indexerEntryBefore = context.removeIndexerScenario?.indexerEntryBeforeRemoval,
         adminEntryBefore = context.removeIndexerScenario?.adminEntryBeforeRemoval,
         payload,
-        writersLengthBefore = context.removeIndexerScenario?.writersLengthBeforeRemoval,
         skipSync = false
     } = {}
 ) {
@@ -185,9 +182,6 @@ export async function assertRemoveIndexerSuccessState(
     }
     if (!payload) {
         throw new Error('assertRemoveIndexerSuccessState requires the removeIndexer payload.');
-    }
-    if (typeof writersLengthBefore !== 'number') {
-        throw new Error('assertRemoveIndexerSuccessState requires writersLengthBefore.');
     }
 
     const decodedBefore = nodeEntryUtils.decode(indexerEntryBefore.value);
@@ -217,7 +211,6 @@ export async function assertRemoveIndexerSuccessState(
     t.ok(b4a.equals(decodedAfter.license, decodedBefore.license), 'license preserved after removeIndexer');
 
     await assertWriterRegistry(t, adminPeer.base, decodedBefore.wk, indexerPeer.wallet.address);
-    await assertWriterIndexUpdates(t, adminPeer.base, writersLengthBefore, indexerPeer.wallet.address);
     await assertAdminFeeDeducted(t, adminPeer.base, adminEntryBefore.value, adminPeer.wallet.address);
     await assertRemoveIndexerPayloadMetadata(
         t,
@@ -240,20 +233,14 @@ export async function assertRemoveIndexerFailureState(
     {
         indexerPeer = context.removeIndexerScenario?.indexerPeer ?? selectIndexerCandidatePeer(context),
         adminPeer = context.adminBootstrap,
-        writersLengthBefore = context.removeIndexerScenario?.writersLengthBeforeRemoval,
         skipSync = false
     } = {}
 ) {
-    const base = adminPeer.base;
-    const writersLength = typeof writersLengthBefore === 'number'
-        ? writersLengthBefore
-        : await readWritersLength(base);
-
-    await assertIndexerStillRegistered(t, base, indexerPeer, writersLength);
+    await assertIndexerStillRegistered(t, adminPeer.base, indexerPeer);
 
     if (!skipSync) {
         await context.sync();
-        await assertIndexerStillRegistered(t, indexerPeer.base, indexerPeer, writersLength);
+        await assertIndexerStillRegistered(t, indexerPeer.base, indexerPeer);
     }
 }
 
@@ -284,20 +271,6 @@ async function assertWriterRegistry(t, base, writingKey, expectedAddress) {
     t.ok(
         b4a.equals(entry.value, addressBuffer),
         'writer registry maps writing key to downgraded writer address'
-    );
-}
-
-async function assertWriterIndexUpdates(t, base, lengthBefore, expectedAddress) {
-    const lengthAfter = await readWritersLength(base);
-    t.is(lengthAfter, lengthBefore + 1, 'writers length increments after removeIndexer');
-
-    const indexEntry = await base.view.get(EntryType.WRITERS_INDEX + lengthBefore);
-    t.ok(indexEntry, 'writers index entry stored after removeIndexer');
-    const addressBuffer = addressUtils.addressToBuffer(expectedAddress, config.addressPrefix);
-    if (!indexEntry?.value || !addressBuffer) return;
-    t.ok(
-        b4a.equals(indexEntry.value, addressBuffer),
-        'writers index entry stores downgraded writer address'
     );
 }
 
@@ -381,7 +354,7 @@ async function assertDemotedNodeState(t, base, address, writingKey) {
     assertIndexerMembershipRemoved(t, base, writingKey);
 }
 
-async function assertIndexerStillRegistered(t, base, indexerPeer, writersLengthBefore) {
+async function assertIndexerStillRegistered(t, base, indexerPeer) {
     const entry = await base.view.get(indexerPeer.wallet.address);
     t.ok(entry, 'indexer entry persists after failed removeIndexer');
     const decoded = nodeEntryUtils.decode(entry?.value);
@@ -392,15 +365,6 @@ async function assertIndexerStillRegistered(t, base, indexerPeer, writersLengthB
     t.is(decoded.isWriter, true, 'writer role preserved after failed removeIndexer');
     t.is(decoded.isWhitelisted, true, 'whitelist flag preserved after failed removeIndexer');
     assertIndexerMembershipPresent(t, base, decoded.wk);
-
-    if (typeof writersLengthBefore === 'number') {
-        const writersLengthAfter = await readWritersLength(base);
-        t.is(
-            writersLengthAfter,
-            writersLengthBefore,
-            'writers length unchanged after failed removeIndexer'
-        );
-    }
 }
 
 function assertIndexerMembershipPresent(t, base, writingKey) {
@@ -414,12 +378,6 @@ async function assertMinimalIndexerState(t, base, indexerPeer) {
     const decoded = nodeEntryUtils.decode(entry?.value);
     t.ok(decoded, 'indexer entry decodes after failed removeIndexer');
     if (!decoded) return;
-}
-
-async function readWritersLength(base) {
-    const entry = await base.view.get(EntryType.WRITERS_LENGTH);
-    if (!entry?.value) return 0;
-    return entry.value.readUInt32BE();
 }
 
 function indexerMembershipIncludes(base, writingKey) {

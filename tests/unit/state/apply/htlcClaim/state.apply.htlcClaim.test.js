@@ -351,8 +351,7 @@ test('State.apply HTLC_CLAIM rejects a second validator claiming the same escrow
     await whitelistAddress(context, secondaryValidator.wallet.address);
     await promotePeerToWriter(t, context, {
         readerPeer: secondaryValidator,
-        validatorPeer,
-        expectedWriterIndex: 1,
+        validatorPeer
     });
     await context.sync();
 

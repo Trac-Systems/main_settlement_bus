@@ -10,8 +10,6 @@ import {
 import { promotePeerToWriter } from '../addWriter/addWriterScenarioHelpers.js';
 import { initializeBalances, whitelistAddress } from '../common/commonScenarioHelper.js';
 import { eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
-import lengthEntryUtils from '../../../../../src/core/state/utils/lengthEntry.js';
-import { EntryType } from '../../../../../src/utils/constants.js';
 
 export default function addIndexerMultipleIndexersInTheNetworkScenario() {
     test('State.apply addIndexer adds multiple indexers sequentially', async t => {
@@ -54,10 +52,9 @@ async function prepareWriterCandidate(t, context, peer) {
     if (!funding) {
         throw new Error('addIndexer scenarios require writerInitialBalance buffer.');
     }
-    const expectedWriterIndex = await deriveNextWriterIndex(context.adminBootstrap.base);
     await initializeBalances(context, [[peer.wallet.address, funding]]);
     await whitelistAddress(context, peer.wallet.address);
-    await promotePeerToWriter(t, context, { readerPeer: peer, expectedWriterIndex });
+    await promotePeerToWriter(t, context, { readerPeer: peer });
 }
 
 async function promoteWriterToIndexer(t, context, writerPeer, trackedIndexers) {
@@ -156,12 +153,4 @@ async function assertPeerObservesIndexers(t, node, trackedIndexers, expectedInde
 
 function getIndexerCount(base) {
     return Object.values(base.system.indexers ?? {}).length;
-}
-
-async function deriveNextWriterIndex(base) {
-    const entry = await base.view.get(EntryType.WRITERS_LENGTH);
-    if (!entry?.value) {
-        return 0;
-    }
-    return lengthEntryUtils.decodeBE(entry.value);
 }

@@ -301,6 +301,26 @@ if (isBareRuntime) {
         await msb.close();
     });
 
+    test('/stats reports the active writer count on a network without a legacy writer index', async t => {
+        const loaded = await loadMainSettlementBus();
+        const msb = new loaded.MainSettlementBus(buildConfig());
+        const log = sinon.stub(console, 'log');
+        t.teardown(async () => {
+            log.restore();
+            await msb.close();
+        });
+        await msb.ready();
+        const { state } = loaded;
+        state.getActiveWriterCount = sinon.stub().resolves(3);
+        state.base.view = { core: { length: 10, signedLength: 10, treeHash: async () => b4a.alloc(32) } };
+        state.base.system = { core: { length: 12, treeHash: async () => b4a.alloc(32) } };
+
+        await msb.verifyDag();
+
+        t.ok(state.getActiveWriterCount.calledOnceWithExactly());
+        t.ok(log.calledWith('Active Writers (including admin, excluding other indexers):', 3));
+    });
+
     test('MainSettlementBus reports replication stalls and stops its guard on close', async t => {
         const loaded = await loadMainSettlementBus();
         // Keep nextTick and the runner's timers native; the guard only uses Date and intervals.

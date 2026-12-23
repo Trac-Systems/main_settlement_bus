@@ -15,7 +15,6 @@ import {
 import { promotePeerToWriter } from '../addWriter/addWriterScenarioHelpers.js';
 import { buildAddIndexerPayload } from '../addIndexer/addIndexerScenarioHelpers.js';
 import { toBalance, BALANCE_FEE } from '../../../../../src/core/state/utils/balance.js';
-import lengthEntryUtils from '../../../../../src/core/state/utils/lengthEntry.js';
 import { safeDecodeApplyOperation } from '../../../../../src/codecs/apply/applyOperationCodec.js';
 import { config } from '../../../../helpers/config.js';
 
@@ -44,14 +43,8 @@ export async function setupAdminRecoveryScenario(t) {
     }
 
     // Promote validators to writers.
-    await promotePeerToWriter(t, context, {
-        readerPeer: validatorPeer1,
-        expectedWriterIndex: await currentWritersLength(adminPeer)
-    });
-    await promotePeerToWriter(t, context, {
-        readerPeer: validatorPeer2,
-        expectedWriterIndex: await currentWritersLength(adminPeer)
-    });
+    await promotePeerToWriter(t, context, { readerPeer: validatorPeer1 });
+    await promotePeerToWriter(t, context, { readerPeer: validatorPeer2 });
 
     // Register validator writers as indexers.
     await addIndexer(context, validatorPeer1);
@@ -80,11 +73,6 @@ async function addIndexer(context, writerPeer) {
     await adminPeer.base.append(payload);
     await adminPeer.base.update();
     await eventFlush();
-}
-
-async function currentWritersLength(adminPeer) {
-    const writersLengthEntry = await adminPeer.base.view.get(EntryType.WRITERS_LENGTH);
-    return writersLengthEntry ? lengthEntryUtils.decodeBE(writersLengthEntry.value) : 0;
 }
 
 export async function buildAdminRecoveryPayload(context) {

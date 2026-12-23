@@ -202,10 +202,13 @@ for (const [operation, setupScenario, buildPayload] of [
     ['ADD_WRITER', setupAddWriterScenario, buildAddWriterPayload],
     ['REMOVE_INDEXER', setupRemoveIndexerScenario, buildRemoveIndexerPayload]
 ]) {
-    test(`${operation} reads the writer count before changing membership`, async t => {
+    test(`${operation} reads the account before changing membership and skips the legacy writer index`, async t => {
         const context = await setupScenario(t);
-        const { base, state } = context.adminBootstrap;
+        const { base, state, wallet } = context.adminBootstrap;
+        const writer = selectWriterPeer(context);
+        const address = writer.wallet.address;
         const payload = await buildPayload(context);
+        const op = safeDecodeApplyOperation(payload);
         const calls = [];
         const host = {
             system: base.system,
@@ -214,27 +217,33 @@ for (const [operation, setupScenario, buildPayload] of [
         };
         const batch = {
             async get(key) {
-                if (key === EntryType.WRITERS_LENGTH) throw new Error('test counter read failure');
+                if (key === address) throw new Error('test account read failure');
                 return base.view.get(key);
             },
-            put: async () => calls.push('put'),
+            put: async key => calls.push(key),
             flush: async () => calls.push('flush'),
             close: async () => calls.push('close')
         };
         const nodes = [{ from: { key: base.local.key }, value: payload }];
-        await t.exception(() => state.applyHandler(nodes, { batch: () => batch }, host), /test counter read failure/);
+        await t.exception(() => state.applyHandler(nodes, { batch: () => batch }, host), /test account read failure/);
         t.alike(calls, ['close'], 'no membership or batch mutations');
 
-        for (const value of [b4a.alloc(3), b4a.alloc(4, 0xff)]) {
-            calls.length = 0;
-            batch.get = async key => key === EntryType.WRITERS_LENGTH ? { value } : base.view.get(key);
-            await state.applyHandler(nodes, { batch: () => batch }, host);
-            t.alike(calls, ['flush', 'close'], 'rejects an invalid or exhausted count before changing membership');
-        }
+        calls.length = 0;
+        batch.get = async key => {
+            if (key === EntryType.WRITERS_LENGTH || key.startsWith(EntryType.WRITERS_INDEX)) {
+                throw new Error('Unexpected legacy writer index read');
+            }
+            return base.view.get(key);
+        };
+        await state.applyHandler(nodes, { batch: () => batch }, host);
+        const membership = operation === 'ADD_WRITER'
+            ? ['addWriter', address, EntryType.WRITER_ADDRESS + writer.base.local.key.toString('hex')]
+            : ['removeWriter', 'addWriter', address];
+        t.alike(calls, [...membership, wallet.address, (op.rao ?? op.aco).tx.toString('hex'), 'flush', 'close']);
     });
 }
 
-test('ADD_ADMIN prepares all nine writes together or rejects the full operation', async t => {
+test('ADD_ADMIN prepares all seven writes together or rejects the full operation', async t => {
     const wallet = await createWallet();
     const state = await openState(t, wallet);
     const { base } = state;
@@ -249,20 +258,19 @@ test('ADD_ADMIN prepares all nine writes together or rejects the full operation'
     };
     for (const [key, count] of [
         [EntryType.LICENSE_COUNT, b4a.alloc(4, 0xff)],
-        [EntryType.LICENSE_INDEX + 1, op.address],
-        [EntryType.WRITERS_LENGTH, b4a.alloc(4, 0xff)]
+        [EntryType.LICENSE_INDEX + 1, op.address]
     ]) {
         const result = await prepare(key, count);
         t.is(result.status, Status.FAILURE);
         t.alike(result.changes, []);
     }
-    const result = await prepare();
+    const result = await prepare(EntryType.WRITERS_LENGTH, b4a.alloc(4, 0xff));
     t.is(result.status, Status.SUCCESS);
     t.ok(result.changes.every(change => change.type === ChangeType.PUT));
     t.alike(result.changes.map(change => change.key), [
         EntryType.LICENSE_COUNT, EntryType.LICENSE_INDEX + 1, wallet.address,
-        EntryType.WRITER_ADDRESS + base.local.key.toString('hex'), EntryType.WRITERS_INDEX + 0,
-        EntryType.WRITERS_LENGTH, EntryType.ADMIN, EntryType.INITIALIZATION, op.cao.tx.toString('hex')
+        EntryType.WRITER_ADDRESS + base.local.key.toString('hex'),
+        EntryType.ADMIN, EntryType.INITIALIZATION, op.cao.tx.toString('hex')
     ]);
 });
 
@@ -324,7 +332,7 @@ test('A late writer preparation failure leaves the signed operation available fo
         commit.restore();
         penalty.restore();
     }
-    t.is(base.view.core.length - start, 9);
+    t.is(base.view.core.length - start, 7);
     for (const payload of [add, remove]) {
         const tx = safeDecodeApplyOperation(payload).rao.tx.toString('hex');
         t.alike((await base.view.get(tx)).value, payload);
@@ -359,7 +367,7 @@ test('ADD_WRITER and REMOVE_WRITER in one batch see consecutive roles and defer 
     }
 
     const length = base.view.core.length;
-    t.is(length - start, 9, 'six puts to add the writer and three to remove it');
+    t.is(length - start, 7, 'four puts to add the writer and three to remove it');
     t.ok((await base.system.get(writerKey)).isRemoved);
     t.absent(nodeEntryUtils.decode((await base.view.get(writer.wallet.address)).value).isWriter);
     // This harness binds the apply handler to a separate base, so drive signed updates explicitly.
