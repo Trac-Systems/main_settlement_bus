@@ -364,11 +364,11 @@ export class MainSettlementBus extends ReadyResource {
 
     async verifyDag() {
         try {
+            const activeWriters = await this.#state.getActiveWriterCount();
             let dagView = await this.#state.base.view.core.treeHash();
             let lengthdagView = this.#state.base.view.core.length;
             let dagSystem = await this.#state.base.system.core.treeHash();
             let lengthdagSystem = this.#state.base.system.core.length;
-            const wl = await this.#state.getWriterLength();
 
             console.log("---------- node & network stats ----------");
             console.log("wallet.publicKey:", this.#wallet?.publicKey?.toString("hex") ?? "unset");
@@ -384,7 +384,7 @@ export class MainSettlementBus extends ReadyResource {
             console.log("discoveryKey:", this.#state.base.discoveryKey ? b4a.toString(this.#state.base.discoveryKey, "hex") : "unset");
             console.log(`VIEW Dag: ${dagView ? dagView.toString("hex") : "unset"} (length: ${lengthdagView || 0})`);
             console.log(`SYSTEM Dag: ${dagSystem ? dagSystem.toString("hex") : "unset"} (length: ${lengthdagSystem || 0})`);
-            console.log("Total Registered Writers:", wl !== null ? wl : 0);
+            console.log("Active Writers (including admin, excluding other indexers):", activeWriters);
             console.log("---------- flags ----------");
             console.log(`isIndexer: ${this.#state?.isIndexer?.() ?? "unset"}`);
             console.log(`isWriter: ${this.#state?.isWritable?.() ?? "unset"}`);

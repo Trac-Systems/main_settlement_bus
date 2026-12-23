@@ -1,7 +1,6 @@
 import b4a from 'b4a';
 import { test } from 'brittle';
 import { eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
-import { EntryType } from '../../../../../src/utils/constants.js';
 import {
     setupRemoveIndexerScenario,
     buildRemoveIndexerPayload,
@@ -14,16 +13,13 @@ import {
 } from '../addIndexer/addIndexerScenarioHelpers.js';
 
 export default function removeIndexerReAddAndRemoveAgainScenario() {
-    test('State.apply removeIndexer can re-downgrade a re-promoted indexer without index drift', async t => {
+    test('State.apply removeIndexer can re-downgrade a re-promoted indexer while preserving the writer key', async t => {
         const context = await setupRemoveIndexerScenario(t, { nodes: 4 });
         const adminPeer = context.adminBootstrap;
         const indexerPeer =
 			context.removeIndexerScenario?.indexerPeer ?? selectIndexerCandidatePeer(context);
 
         // First removeIndexer
-        const writersLengthBeforeFirstRemove =
-			context.removeIndexerScenario?.writersLengthBeforeRemoval ??
-			(await readWritersLength(adminPeer.base));
         const indexerEntryBeforeFirstRemove =
 			context.removeIndexerScenario?.indexerEntryBeforeRemoval ??
 			(await adminPeer.base.view.get(indexerPeer.wallet.address));
@@ -45,7 +41,6 @@ export default function removeIndexerReAddAndRemoveAgainScenario() {
             indexerEntryBefore: { value: b4a.from(indexerEntryBeforeFirstRemove.value) },
             adminEntryBefore: { value: b4a.from(adminEntryBeforeFirstRemove.value) },
             payload: firstRemovePayload,
-            writersLengthBefore: writersLengthBeforeFirstRemove,
             skipSync: true
         });
 
@@ -67,7 +62,6 @@ export default function removeIndexerReAddAndRemoveAgainScenario() {
         });
 
         // Second removeIndexer
-        const writersLengthBeforeSecondRemove = await readWritersLength(adminPeer.base);
         const indexerEntryBeforeSecondRemove = await adminPeer.base.view.get(indexerPeer.wallet.address);
         const adminEntryBeforeSecondRemove = await adminPeer.base.view.get(adminPeer.wallet.address);
         const secondRemovePayload = await buildRemoveIndexerPayload(context, {
@@ -85,14 +79,7 @@ export default function removeIndexerReAddAndRemoveAgainScenario() {
             indexerEntryBefore: { value: b4a.from(indexerEntryBeforeSecondRemove.value) },
             adminEntryBefore: { value: b4a.from(adminEntryBeforeSecondRemove.value) },
             payload: secondRemovePayload,
-            writersLengthBefore: writersLengthBeforeSecondRemove,
             skipSync: true
         });
     });
-}
-
-async function readWritersLength(base) {
-    const entry = await base.view.get(EntryType.WRITERS_LENGTH);
-    if (!entry?.value) return 0;
-    return entry.value.readUInt32BE();
 }

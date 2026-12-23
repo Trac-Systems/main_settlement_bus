@@ -192,7 +192,6 @@ new OperationAlreadyAppliedScenario({
             indexerEntryBefore: context.removeIndexerScenario?.indexerEntryBeforeRemoval,
             adminEntryBefore: context.removeIndexerScenario?.adminEntryBeforeRemoval,
             payload: validPayload,
-            writersLengthBefore: context.removeIndexerScenario?.writersLengthBeforeRemoval,
             skipSync: true
         }),
     beforeInvalidApply: ({ context, node }) => {

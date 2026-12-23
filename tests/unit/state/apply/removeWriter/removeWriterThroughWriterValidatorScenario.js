@@ -43,8 +43,7 @@ export default function removeWriterThroughWriterValidatorScenario() {
                 validatorPeer: adminPeer,
                 writerInitialBalance: context.addWriterScenario?.writerInitialBalance,
                 validatorBalanceBefore: adminBalanceBeforeFirstAdd,
-                payload: firstAddPayload,
-                expectedWriterIndex: 1
+                payload: firstAddPayload
             });
 
             const adminBalanceBeforeSecondAdd = await readNodeBalanceBuffer(adminPeer);
@@ -62,8 +61,7 @@ export default function removeWriterThroughWriterValidatorScenario() {
                 writerInitialBalance:
 					targetWriterInitialBalance ?? context.addWriterScenario?.writerInitialBalance,
                 validatorBalanceBefore: adminBalanceBeforeSecondAdd,
-                payload: secondAddPayload,
-                expectedWriterIndex: 2
+                payload: secondAddPayload
             });
 
             const writerEntryBeforeRemoval = await adminPeer.base.view.get(targetWriterPeer.wallet.address);

@@ -148,15 +148,6 @@ export const sharedApply = baseState => class extends baseState {
         }
     }
 
-    async _updateWritersIndex(batch) {
-        const count = await this._getEntryApply(EntryType.WRITERS_LENGTH, batch);
-        if (count !== null && !isBufferValid(count, 4)) return null;
-
-        const length = count === null ? 0 : lengthEntryUtils.decodeBE(count);
-        if (length === UINT32_MAX) return null;
-        return { length, incrementedLength: lengthEntryUtils.incrementBE(length) };
-    }
-
     _safeLogApply(operationType = "Common", errorMessage, writingKey = null) {
         if (!this._config.enableErrorApplyLogs) return;
         try {

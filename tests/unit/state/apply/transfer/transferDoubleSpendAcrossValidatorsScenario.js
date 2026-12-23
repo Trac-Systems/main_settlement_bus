@@ -42,8 +42,7 @@ export default function transferDoubleSpendAcrossValidatorsScenario() {
         await whitelistAddress(context, secondaryValidator.wallet.address);
         await promotePeerToWriter(t, context, {
             readerPeer: secondaryValidator,
-            validatorPeer: context.adminBootstrap,
-            expectedWriterIndex: 2
+            validatorPeer: context.adminBootstrap
         });
         await context.sync();
 

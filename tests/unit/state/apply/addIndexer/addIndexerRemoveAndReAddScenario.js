@@ -1,7 +1,6 @@
 import b4a from 'b4a';
 import { test } from 'brittle';
 import nodeEntryUtils from '../../../../../src/core/state/utils/nodeEntry.js';
-import { EntryType } from '../../../../../src/utils/constants.js';
 import {
     setupAddIndexerScenario,
     selectIndexerCandidatePeer,
@@ -52,8 +51,6 @@ export default function addIndexerRemoveAndReAddScenario() {
         );
 
         // Remove indexer
-        const writersLengthBeforeRemove = await readWritersLength(adminPeer);
-
         const removePayload = await buildRemoveIndexerPayload(context, {
             indexerPeer: writerPeer,
             adminPeer
@@ -72,12 +69,6 @@ export default function addIndexerRemoveAndReAddScenario() {
             'admin balance reduced by removeIndexer fee'
         );
 
-        const writersLengthAfterRemove = await readWritersLength(adminPeer);
-        t.is(
-            writersLengthAfterRemove,
-            writersLengthBeforeRemove + 1,
-            'writers length increments after removeIndexer'
-        );
         t.is(
             readIndexerMembership(adminPeer.base, writerPeer.base.local.key),
             false,
@@ -98,12 +89,6 @@ export default function addIndexerRemoveAndReAddScenario() {
             'admin balance reduced by re-add fee'
         );
 
-        const writersLengthAfterReAdd = await readWritersLength(adminPeer);
-        t.is(
-            writersLengthAfterReAdd,
-            writersLengthAfterRemove,
-            'writers length remains stable after re-adding indexer'
-        );
         ensureIndexerRegistration(adminPeer.base, writerPeer.base.local.key);
         t.is(
             readIndexerMembership(adminPeer.base, writerPeer.base.local.key),
@@ -126,12 +111,6 @@ async function assertWriterDemotedToWriter(t, base, writerPeer) {
     t.is(decoded.isWriter, true, 'writer role remains assigned after removeIndexer');
     t.is(decoded.isIndexer, false, 'writer no longer an indexer after removeIndexer');
     t.ok(b4a.equals(decoded.wk, writerPeer.base.local.key), 'writer key preserved after removeIndexer');
-}
-
-async function readWritersLength(adminPeer) {
-    const entry = await adminPeer.base.view.get(EntryType.WRITERS_LENGTH);
-    if (!entry?.value) return 0;
-    return entry.value.readUInt32BE();
 }
 
 function readIndexerMembership(base, writingKey) {

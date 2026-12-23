@@ -497,9 +497,9 @@ export const stateApi = baseState => class extends baseState {
     }
 
     /**
-     * Reads the signed writer index length. Use `getActiveWriterCount` for current membership.
+     * Reads the historical writer count frozen at HF001. Use `getActiveWriterCount` for current membership.
      *
-     * @returns {Promise<number|null>} Number of indexed entries, or `null` before initialization.
+     * @returns {Promise<number|null>} Number of legacy entries, or `null` on a fresh 0.3 network.
      */
     async getWriterLength() {
         const writersLength = await this.getSigned(EntryType.WRITERS_LENGTH);
@@ -526,7 +526,7 @@ export const stateApi = baseState => class extends baseState {
     }
 
     /**
-     * Reads a wallet address from the signed writer index.
+     * Reads a wallet address from the historical writer index frozen at HF001.
      *
      * @param {number} index Zero-based writer index.
      * @returns {Promise<Buffer|null>} Address bytes, or `null` if the entry is absent

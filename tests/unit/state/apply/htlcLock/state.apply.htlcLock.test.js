@@ -426,8 +426,7 @@ test('State.apply HTLC_LOCK rejects a second validator spending locked funds', a
     await whitelistAddress(context, secondaryValidator.wallet.address);
     await promotePeerToWriter(t, context, {
         readerPeer: secondaryValidator,
-        validatorPeer,
-        expectedWriterIndex: 1
+        validatorPeer
     });
     await context.sync();
 
