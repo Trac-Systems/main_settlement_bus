@@ -1,5 +1,7 @@
 import ReadyResource from 'ready-resource';
 import Autobase from 'autobase';
+import { HardforkManager } from '../hardfork/HardforkManager.js';
+import { releases } from '../hardfork/forks/index.js';
 import Hyperbee from 'hyperbee';
 import { ACK_INTERVAL, AUTOBASE_VALUE_ENCODING, CustomEventType, EventType, HYPERBEE_KEY_ENCODING, HYPERBEE_VALUE_ENCODING, TRAC_NAMESPACE } from '../../utils/constants.js';
 import { sleep } from '../../utils/helpers.js';
@@ -67,6 +69,7 @@ const StateBase = [
 class State extends StateBase {
     _writeQueue = new PQueue({ concurrency: 1 });
     _base;
+    _hardforkManager;
     _bee;
     _store;
     _writingKey;
@@ -101,15 +104,17 @@ class State extends StateBase {
         this._store = store;
 
         this._stateValidationSchema = new StateValidationSchema(config);
+        this._hardforkManager = new HardforkManager(config, releases);
         this._base = new Autobase(this._store, this._config.bootstrap, {
             ackInterval: ACK_INTERVAL,
             valueEncoding: AUTOBASE_VALUE_ENCODING,
             bigBatches: false,
             optimistic: false,
-            fastForward: true,
+            fastForward: !this._hardforkManager.enabled,
             open: this._setupHyperbee.bind(this),
             apply: this.applyHandler,
         })
+        if (this._hardforkManager.enabled) this._base.pause();
     }
 
     get base() {
@@ -125,12 +130,18 @@ class State extends StateBase {
     }
 
     get applyHandler() {
-        return this._apply.bind(this);
+        return this._hardforkManager.wrapApply(this._apply.bind(this));
     }
 
     async _open() {
         console.log("State initialization...")
         await this._base.ready();
+        try {
+            await this._hardforkManager.initialize(this._base);
+        } catch (error) {
+            await this._base.close();
+            throw error;
+        }
         this._writingKey = this._base.local.key;
 
         // Catch-up events describe state which is already available at startup.

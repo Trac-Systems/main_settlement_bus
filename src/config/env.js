@@ -192,6 +192,15 @@ const configData = {
     }
 }
 
+// Release definitions use the preset identity regardless of node-specific overrides.
+export function getNetworkIdentity(environment) {
+    if (!Object.hasOwn(configData, environment)) {
+        throw new Error(`Unknown network environment "${environment}".`);
+    }
+    const { bootstrap, networkId } = configData[environment];
+    return { bootstrap, networkId };
+}
+
 export const createConfig = (environment, options) => {
     return new Config(options, configData[environment])
 }

@@ -2,19 +2,26 @@ import test from 'brittle';
 import b4a from 'b4a';
 import process from 'process';
 
-import { createConfig, ENV } from '../../../src/config/env.js';
+import { createConfig, ENV, getNetworkIdentity } from '../../../src/config/env.js';
 
 test('Config: shipped presets still construct successfully', t => {
-    const environments = [ENV.MAINNET, ENV.DEVELOPMENT, ENV.TESTNET1];
-
-    for (const environment of environments) {
+    for (const environment of Object.values(ENV)) {
         const config = createConfig(environment, {});
 
         t.ok(b4a.isBuffer(config.bootstrap), `${environment}: bootstrap should be normalized to a buffer`);
         t.ok(b4a.isBuffer(config.channel), `${environment}: channel should be normalized to a buffer`);
         t.is(config.bootstrap.length, 32, `${environment}: bootstrap should be 32 bytes`);
         t.is(config.channel.length, 32, `${environment}: channel should be 32 bytes`);
+        t.alike(getNetworkIdentity(environment), {
+            bootstrap: b4a.toString(config.bootstrap, 'hex'),
+            networkId: config.networkId
+        });
     }
+});
+
+test('Network identity rejects unknown presets', t => {
+    t.exception(() => getNetworkIdentity('unknown'), /Unknown network environment/);
+    t.exception(() => getNetworkIdentity('constructor'), /Unknown network environment/);
 });
 
 test('Config: log timestamp can be enabled or disabled', t => {
