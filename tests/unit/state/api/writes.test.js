@@ -63,20 +63,24 @@ test('StateApi only publishes role changes matching the signed transaction and f
     t.alike(events, [[IS_NON_INDEXER, key]], 'a matching role alone does not confirm the transaction');
 });
 
-test('StateApi fast-forward picks up a new consensus config once and ignores old checkpoints', async t => {
+test('StateApi refreshes membership on each new fast-forward and only publishes new consensus configs', async t => {
     const { state, view } = createStateApi();
     const queue = new StateEventQueue();
     state._stateEventQueue = queue;
     const events = [];
-    state._emitEvent = (...args) => events.push(args);
+    state._emitEvent = type => events.push(type);
+    const { CONSENSUS_CONFIG_CHANGED, MEMBERSHIP_RESYNC } = CustomEventType;
     const config = { value: b4a.from([0, 0, 0, 1]), seq: 7 };
     view.checkout = () => ({ get: key => key === EntryType.CONSENSUS_CONFIG_CURRENT ? config : null, close: async () => {} });
     queue.clear(7);
-    for (const length of [10, 10, 12]) {
+    async function fastForward(length) {
         queue.fastForward(length);
         await state.handleViewUpdate(length);
+        return events.splice(0);
     }
-    t.alike(events, [[CustomEventType.CONSENSUS_CONFIG_CHANGED]]);
+    t.alike(await fastForward(10), [CONSENSUS_CONFIG_CHANGED, MEMBERSHIP_RESYNC]);
+    t.alike(await fastForward(10), [], 'repeating the checkpoint emits nothing');
+    t.alike(await fastForward(12), [MEMBERSHIP_RESYNC], 'the config is unchanged');
 });
 
 test('StateApi recovers the signed config and requests one membership refresh after overflow', async t => {

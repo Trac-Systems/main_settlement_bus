@@ -85,8 +85,8 @@ export async function readSignedEvents(view, prefix, { events, from, to, fastFor
         }
 
         const ordered = [...ready.values()].sort((a, b) => a.seq - b.seq);
-        // Evicted membership changes no longer have a transaction hash to check.
-        if (resync) ordered.push({ type: CustomEventType.MEMBERSHIP_RESYNC });
+        // Fast-forward and queue overflow can both skip individual role changes.
+        if (fastForward || resync) ordered.push({ type: CustomEventType.MEMBERSHIP_RESYNC });
         return ordered;
     } finally {
         await snapshot.close();
