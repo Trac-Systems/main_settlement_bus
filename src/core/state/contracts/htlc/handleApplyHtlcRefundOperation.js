@@ -9,6 +9,7 @@ import { toBalance } from '../../utils/balance.js';
 import * as escrowEntryUtils from '../../utils/escrowEntry.js';
 import { putChange } from '../ApplyChanges.js';
 
+/** @param {import('../SharedApply.js').SharedApplyBase} baseState */
 export const handleApplyHtlcRefundOperation = baseState => class extends baseState {
 
     /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
@@ -88,10 +89,8 @@ export const handleApplyHtlcRefundOperation = baseState => class extends baseSta
             return this._failApply("Validator consistency check failed.");
         }
 
-        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
-        if (indexersSequenceState === null || !b4a.equals(op.hro.txv, indexersSequenceState)) {
-            return this._failApply("Transaction was not executed.");
-        }
+        const txvFailure = await this._validateTxvApply(op.hro.txv, batch, base);
+        if (txvFailure) return txvFailure;
 
         const refundTxHashHex = b4a.toString(op.hro.tx, 'hex');
         if (await this._getEntryApply(refundTxHashHex, batch) !== null) {

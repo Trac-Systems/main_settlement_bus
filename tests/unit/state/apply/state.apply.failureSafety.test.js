@@ -64,7 +64,7 @@ test('Whitelist confirmation distinguishes a pending append from a signed reject
     const writerKey = state.writingKey.toString('hex');
     const factory = applyStateMessageFactory(wallet, overrideConfig({ bootstrap: state.base.local.key }));
     const other = await factory.buildCompleteAppendWhitelistMessage(
-        wallet.address, reader.address, await state.getIndexerSequenceState()
+        wallet.address, reader.address, await state.getCurrentTxv()
     );
     const otherPayload = safeEncodeApplyOperation(other);
     await state._preflightWhitelist(otherPayload);

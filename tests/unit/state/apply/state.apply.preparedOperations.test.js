@@ -114,8 +114,15 @@ test('Genesis and consensus config changes stay unpublished if the batch fails t
         type: ChangeType.QUEUE_EVENT,
         event: { type: CustomEventType.GENESIS_EPOCH_CREATED, args: [{ epoch: 0n, proposerAddress: wallet.address }] }
     });
-    const staged = new Map(first.changes.slice(0, -1).map(({ key, value }) => [key, value]));
-    const second = await prepareOperation(peer, config, staged);
+    const staged = base.view.batch();
+    let second;
+    try {
+        for (const { key, value } of first.changes.slice(0, -1)) await staged.put(key, value);
+        const node = { value: config, from: { key: base.local.key } };
+        second = await state._handleApplySetConsensusConfig(safeDecodeApplyOperation(config), base.view, base, node, staged);
+    } finally {
+        await staged.close();
+    }
     t.is(second.status, Status.SUCCESS);
     t.ok(validChanges(second.changes));
     t.alike(second.changes.at(-1), {
@@ -124,18 +131,15 @@ test('Genesis and consensus config changes stay unpublished if the batch fails t
     });
     t.alike(events, [], 'preparation is silent');
 
-    const writes = new Map();
-    const batch = {
-        get: async key => writes.has(key) ? { value: writes.get(key) } : base.view.get(key),
-        put: async (key, value) => writes.set(key, value),
-        flush: async () => { throw new Error('test flush failure'); },
-        close: sinon.stub().resolves()
-    };
+    const batch = base.view.batch();
+    const writes = sinon.spy(batch, 'put');
+    sinon.stub(batch, 'flush').rejects(new Error('test flush failure'));
+    sinon.spy(batch, 'close');
     const nodes = [genesis, config].map(value => ({ value, from: { key: base.local.key } }));
     const view = { batch: () => batch, core: base.view.core };
     await t.exception(() => state.applyHandler(nodes, view, { system: base.system }), /test flush failure/);
     t.ok(batch.close.calledOnce);
-    t.ok(writes.has(EntryType.CONSENSUS_CONFIG_RECORD + 1), 'the second operation saw genesis');
+    t.ok(writes.calledWith(EntryType.CONSENSUS_CONFIG_RECORD + 1), 'the second operation saw genesis');
     await state.handleViewUpdate(Number.MAX_SAFE_INTEGER, base.view);
     t.alike(events, [], 'failed flush leaves no pending events');
 });

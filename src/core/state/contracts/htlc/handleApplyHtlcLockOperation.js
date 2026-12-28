@@ -10,6 +10,7 @@ import * as escrowEntryUtils from '../../utils/escrowEntry.js';
 import { createHtlcLockSigningMessage, verifyOrderedHtlcCosignerSignatures } from './lockAuthorization.js';
 import { putChange } from '../ApplyChanges.js';
 
+/** @param {import('../SharedApply.js').SharedApplyBase} baseState */
 export const handleApplyHtlcLockOperation = baseState => class extends baseState {
 
     /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
@@ -114,13 +115,8 @@ export const handleApplyHtlcLockOperation = baseState => class extends baseState
             return this._failApply("Failed to verify validator signature.");
         }
 
-        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
-        if (indexersSequenceState === null) {
-            return this._failApply("Indexer sequence state is invalid.");
-        }
-        if (!b4a.equals(op.hlo.txv, indexersSequenceState)) {
-            return this._failApply("Transaction was not executed.");
-        }
+        const txvFailure = await this._validateTxvApply(op.hlo.txv, batch, base);
+        if (txvFailure) return txvFailure;
 
         const validatorEntryBuffer = await this._getEntryApply(validatorAddressString, batch);
         if (!await this._isValidatorValidApply(validatorEntryBuffer, node, op)) {

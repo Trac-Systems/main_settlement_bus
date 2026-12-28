@@ -9,6 +9,7 @@ import nodeRoleUtils from '../../utils/roles.js';
 import { BALANCE_FEE, toBalance } from '../../utils/balance.js';
 import { ChangeType, putChange } from '../ApplyChanges.js';
 
+/** @param {import('../SharedApply.js').SharedApplyBase} baseState */
 export const handleApplyRemoveIndexerOperation = baseState => class extends baseState {
 
     /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
@@ -96,14 +97,8 @@ export const handleApplyRemoveIndexerOperation = baseState => class extends base
         }
 
         // verify tx validity - prevent deferred execution attack
-        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
-        if (indexersSequenceState === null) {
-            return this._failApply("Indexer sequence state is invalid.");
-        }
-
-        if (!b4a.equals(op.aco.txv, indexersSequenceState)) {
-            return this._failApply("Transaction was not executed.");
-        }
+        const txvFailure = await this._validateTxvApply(op.aco.txv, batch, base);
+        if (txvFailure) return txvFailure;
 
         // anti-replay attack
         const opEntry = await this._getEntryApply(txHashHexString, batch);

@@ -11,11 +11,11 @@ import * as escrowEntryUtils from '../../../../../src/core/state/utils/escrowEnt
 import nodeEntryUtils from '../../../../../src/core/state/utils/nodeEntry.js';
 import {$TNK, toBalance} from '../../../../../src/core/state/utils/balance.js';
 import {BALANCE_BYTE_LENGTH, EntryType, OperationType} from '../../../../../src/utils/constants.js';
-import {bigIntToBuffer, createMessage, uint64ToBuffer, ZERO_WK} from '../../../../../src/utils/buffer.js';
+import {bigIntToBuffer, createMessage, ZERO_WK} from '../../../../../src/utils/buffer.js';
 import nodeRoleUtils from '../../../../../src/core/state/utils/roles.js';
-import {deriveIndexerSequenceState, eventFlush} from '../../../../helpers/autobaseTestHelpers.js';
+import {deriveIndexerSequenceState, deriveTxv, eventFlush} from '../../../../helpers/autobaseTestHelpers.js';
 import {config} from '../../../../helpers/config.js';
-import {assertPreparedWrites} from '../common/prepareOperation.js';
+import {assertPreparedWrites, prepareOperation} from '../common/prepareOperation.js';
 import {applyWithEntryOverrides} from '../setGenesisEpoch/setGenesisEpochScenarioHelpers.js';
 import {initializeBalances, whitelistAddress} from '../common/commonScenarioHelper.js';
 import {promotePeerToWriter} from '../addWriter/addWriterScenarioHelpers.js';
@@ -28,6 +28,8 @@ import {
     DEFAULT_PREIMAGE,
     DEFAULT_PRINCIPAL,
     DEFAULT_SURCHARGE,
+    epochOverrides,
+    fixtureEpochHash,
     readLockState,
     readNodeEntry,
     setupHtlcLockScenario,
@@ -40,7 +42,7 @@ async function buildClaimPayload(context, lockPayload, {
     txValidity = null,
 } = {}) {
     const lockId = decodeHtlcLockPayload(lockPayload).hlo.tx;
-    txValidity ??= await deriveIndexerSequenceState(context.htlcLockScenario.validatorPeer.base);
+    txValidity ??= await deriveTxv(context.htlcLockScenario.validatorPeer.base);
     const partial = await applyStateMessageFactory(wallet, config)
         .buildPartialHtlcClaimOperationMessage(wallet.address, txValidity, lockId, preimage);
     const complete = await applyStateMessageFactory(validatorWallet, config)
@@ -289,14 +291,12 @@ test('State.apply HTLC_CLAIM stops at the refund epoch', async t => {
     const {validatorPeer, claimantPeer} = context.htlcLockScenario;
     const lockPayload = await buildHtlcLockPayload(context);
     await appendHtlcLock(context, lockPayload);
-    const claimPayload = await buildClaimPayload(context, lockPayload);
     const refundEpoch = decodeHtlcLockPayload(lockPayload).hlo.re;
+    const claimPayload = await buildClaimPayload(context, lockPayload, {txValidity: fixtureEpochHash(refundEpoch)});
+    const overrides = epochOverrides(refundEpoch);
 
-    await applyWithEntryOverrides(
-        context,
-        claimPayload,
-        new Map([[EntryType.EPOCH_CURRENT, uint64ToBuffer(refundEpoch.readBigUInt64BE(0))]])
-    );
+    t.is((await prepareOperation(validatorPeer, claimPayload, overrides)).reason, 'Claim window has expired.');
+    await applyWithEntryOverrides(context, claimPayload, overrides);
 
     t.is((await readLockState(validatorPeer.base, lockPayload)).escrow.status, escrowEntryUtils.Status.PENDING);
     t.is(await readNodeEntry(validatorPeer.base, claimantPeer.wallet.address), null, 'expired claim pays nothing');
@@ -463,7 +463,9 @@ test('State.apply HTLC_CLAIM rejects stale transaction validity and invalid epoc
     const lockPayload = await buildHtlcLockPayload(context);
     await appendHtlcLock(context, lockPayload);
     const staleClaim = await buildClaimPayload(context, lockPayload, {txValidity: b4a.alloc(32, 0x7f)});
-    const invalidEpochClaim = await buildClaimPayload(context, lockPayload);
+    const invalidEpochClaim = await buildClaimPayload(context, lockPayload, {
+        txValidity: await deriveIndexerSequenceState(validatorPeer.base)
+    });
 
     await appendHtlcLock(context, staleClaim);
     await applyWithEntryOverrides(context, invalidEpochClaim, new Map([[EntryType.EPOCH_CURRENT, null]]));

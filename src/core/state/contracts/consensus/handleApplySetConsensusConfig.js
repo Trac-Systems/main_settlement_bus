@@ -7,6 +7,7 @@ import addressUtils from '../../utils/address.js';
 import adminEntryUtils from '../../utils/adminEntry.js';
 import { ChangeType, putChange } from '../ApplyChanges.js';
 
+/** @param {import('../SharedApply.js').SharedApplyBase} baseState */
 export const handleApplySetConsensusConfig = baseState => class extends baseState {
 
     /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
@@ -80,14 +81,8 @@ export const handleApplySetConsensusConfig = baseState => class extends baseStat
             return this._failApply("Failed to verify message signature.");
         }
 
-        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
-        if (indexersSequenceState === null) {
-            return this._failApply("Indexer sequence state is invalid.");
-        }
-
-        if (!b4a.equals(op.cco.txv, indexersSequenceState)) {
-            return this._failApply("Transaction was not executed.");
-        }
+        const txvFailure = await this._validateTxvApply(op.cco.txv, batch, base);
+        if (txvFailure) return txvFailure;
 
         const txHashHexString = op.cco.tx.toString('hex');
         const opEntry = await this._getEntryApply(txHashHexString, batch);

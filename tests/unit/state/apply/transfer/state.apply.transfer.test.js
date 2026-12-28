@@ -292,7 +292,7 @@ new IndexerSequenceStateInvalidScenario({
     buildValidPayload: context => buildTransferPayload(context),
     assertStateUnchanged: (t, context, _valid, invalidPayload) =>
         assertTransferFailureState(t, context, { payload: invalidPayload }),
-    expectedLogs: ['Indexer sequence state is invalid.']
+    expectedLogs: ['Invalid transaction validity state.']
 }).performScenario();
 
 new TransactionValidityMismatchScenario({
@@ -616,7 +616,7 @@ new IndexerSequenceStateInvalidScenario({
     buildValidPayload: context => buildTransferPayload(context),
     assertStateUnchanged: (t, context, _valid, invalidPayload) =>
         assertTransferFailureState(t, context, { payload: invalidPayload }),
-    expectedLogs: ['Indexer sequence state is invalid.']
+    expectedLogs: ['Invalid transaction validity state.']
 }).performScenario();
 
 new InvalidSignatureValidationScenario({

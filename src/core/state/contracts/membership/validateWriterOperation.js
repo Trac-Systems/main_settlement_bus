@@ -5,7 +5,10 @@ import { createMessage, NULL_BUFFER, ZERO_WK } from '../../../../utils/buffer.js
 import addressUtils from '../../utils/address.js';
 import { Status } from '../../utils/transaction.js';
 
-// Both writer operations verify the same signed fields against the current batch.
+/**
+ * Both writer operations verify the same signed fields against the current batch.
+ * @param {InstanceType<import('../SharedApply.js').SharedApplyBase>} state
+ */
 export async function validateWriterOperation(state, type, op, base, node, batch) {
     if (!state._stateValidationSchema.validateRoleAccessOperation(op)) {
         return state._failApply("Contract schema validation failed.");
@@ -105,14 +108,8 @@ export async function validateWriterOperation(state, type, op, base, node, batch
     }
 
     // verify tx validity - prevent deferred execution attack
-    const indexersSequenceState = await state._getIndexerSequenceStateApply(base);
-    if (indexersSequenceState === null) {
-        return state._failApply("Indexer sequence state is invalid.");
-    }
-
-    if (!b4a.equals(op.rao.txv, indexersSequenceState)) {
-        return state._failApply("Transaction was not executed.");
-    }
+    const txvFailure = await state._validateTxvApply(op.rao.txv, batch, base);
+    if (txvFailure) return txvFailure;
 
     const validatorEntryBuffer = await state._getEntryApply(validatorAddressString, batch);
 

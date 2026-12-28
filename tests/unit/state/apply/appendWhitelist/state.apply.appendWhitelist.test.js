@@ -168,7 +168,7 @@ new IndexerSequenceStateInvalidScenario({
             skipSync: true,
             readerAddress: invalidPayload?.address
         }),
-    expectedLogs: ['Indexer sequence state is invalid.']
+    expectedLogs: ['Invalid transaction validity state.']
 }).performScenario();
 
 new TransactionValidityMismatchScenario({

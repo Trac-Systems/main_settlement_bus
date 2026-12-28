@@ -8,6 +8,7 @@ import adminEntryUtils from '../../utils/adminEntry.js';
 import { createGenesisEpochProof } from '../../utils/epochProof.js';
 import { ChangeType, putChange } from '../ApplyChanges.js';
 
+/** @param {import('../SharedApply.js').SharedApplyBase} baseState */
 export const handleApplySetGenesisEpoch = baseState => class extends baseState {
 
     /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
@@ -90,14 +91,8 @@ export const handleApplySetGenesisEpoch = baseState => class extends baseState {
         }
 
         // verify tx validity - prevent deferred execution attack
-        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
-        if (indexersSequenceState === null) {
-            return this._failApply("Indexer sequence state is invalid.");
-        }
-
-        if (!b4a.equals(op.cco.txv, indexersSequenceState)) {
-            return this._failApply("Transaction was not executed.");
-        }
+        const txvFailure = await this._validateTxvApply(op.cco.txv, batch, base);
+        if (txvFailure) return txvFailure;
 
         // anti-replay attack
         const opEntry = await this._getEntryApply(txHashHexString, batch);
@@ -155,6 +150,8 @@ export const handleApplySetGenesisEpoch = baseState => class extends baseState {
             putChange(EntryType.EPOCH_HASH + epochProofHash.toString('hex'), genesisEpoch),
             // Record 0 preserves the initial config, including the genesis format version.
             putChange(EntryType.CONSENSUS_CONFIG_CURRENT, safeWriteUInt32BE(0)),
+            // Keep the receipt immediately after config 0. genesisLegacyTxv reads
+            // this pair to recover the last pre-genesis TXV throughout epoch 0.
             putChange(genesisConsensusConfigKey, encodedConsensusConfig),
             putChange(txHashHexString, node.value),
             {

@@ -167,7 +167,7 @@ new IndexerSequenceStateInvalidScenario({
     setupScenario: setupRemoveIndexerScenario,
     buildValidPayload: context => buildRemoveIndexerPayload(context),
     assertStateUnchanged: (t, context) => assertRemoveIndexerGuardFailureState(t, context, { skipSync: true }),
-    expectedLogs: ['Indexer sequence state is invalid.']
+    expectedLogs: ['Invalid transaction validity state.']
 }).performScenario();
 
 new TransactionValidityMismatchScenario({

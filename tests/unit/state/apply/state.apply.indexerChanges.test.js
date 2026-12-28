@@ -9,13 +9,14 @@ import { $TNK } from '../../../../src/core/state/utils/balance.js';
 import nodeEntryUtils from '../../../../src/core/state/utils/nodeEntry.js';
 import { Status } from '../../../../src/core/state/utils/transaction.js';
 import { createMessage } from '../../../../src/utils/buffer.js';
-import { CustomEventType } from '../../../../src/utils/constants.js';
+import { CustomEventType, EntryType } from '../../../../src/utils/constants.js';
 import { buildAddAdminRequesterPayload } from './addAdmin/addAdminScenarioHelpers.js';
 import { initializeBalances, whitelistAddress } from './common/commonScenarioHelper.js';
 import { buildAddWriterPayload } from './addWriter/addWriterScenarioHelpers.js';
 import {
     buildAddIndexerPayload, buildRemoveIndexerPayload, buildRemoveIndexerPayloadWithTxValidity, selectIndexerCandidatePeer
 } from './addIndexer/addIndexerScenarioHelpers.js';
+import { buildSetGenesisEpochPayload } from './setGenesisEpoch/setGenesisEpochScenarioHelpers.js';
 import { setupRemoveIndexerScenario } from './removeIndexer/removeIndexerScenarioHelpers.js';
 
 async function setupIndexerPeers(t) {
@@ -105,7 +106,7 @@ test('ADD_INDEXER and REMOVE_INDEXER prepare ordered changes and publish the rol
     }
 });
 
-test('An indexer change updates txv for subsequent operations in the same batch', async t => {
+test('Before genesis an indexer change updates TXV for subsequent operations in the same batch', async t => {
     const context = await setupIndexerPeers(t);
     const { state, base } = context.adminBootstrap;
     const peer = selectIndexerCandidatePeer(context);
@@ -184,3 +185,35 @@ test('REMOVE_INDEXER rejects the last active indexer before any membership chang
     const result = await state._handleApplyRemoveIndexerOperation(safeDecodeApplyOperation(value), readOnly, host, node, readOnly);
     t.alike(result, { status: Status.FAILURE, changes: [], reason: 'Cannot remove the last indexer.' });
 });
+
+for (const initiallyPromoted of [false, true]) {
+    test(`Epoch zero keeps its original TXVs across membership changes starting with ${initiallyPromoted ? 2 : 1} indexers`, async t => {
+        const context = await setupIndexerPeers(t);
+        const { state, base } = context.adminBootstrap;
+        const peer = selectIndexerCandidatePeer(context);
+        const change = async promote => {
+            await state.append(promote ? await buildAddIndexerPayload(context) : await buildRemoveIndexerPayload(context));
+            await context.sync();
+            await peer.base.append(null);
+            await context.sync();
+            await base.append(null);
+            await context.sync();
+        };
+        if (initiallyPromoted) await change(true);
+        const legacy = await state.getIndexerSequenceState();
+        await state.append(await buildSetGenesisEpochPayload(context));
+        await context.sync();
+        const expected = { current: await state.get(EntryType.EPOCH + '0'), previous: legacy };
+        t.ok(expected.current);
+        t.alike(await state.getTxvWindow(), expected);
+        for (const promote of [!initiallyPromoted, initiallyPromoted]) {
+            await change(promote);
+            t.is(base.system.indexers.length, promote ? 2 : 1);
+            t.alike(await state.getTxvWindow(), expected);
+            t.alike(await peer.state.getTxvWindow(), expected);
+            t.is(await state._validateTxvApply(legacy, base.view, base), null);
+            t.is(await state._validateTxvApply(expected.current, base.view, base), null);
+            t.is(await state.get('/txv/window'), null);
+        }
+    });
+}

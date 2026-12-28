@@ -154,7 +154,7 @@ new IndexerSequenceStateInvalidScenario({
     buildValidPayload: buildDefaultBalanceInitializationPayload,
     assertStateUnchanged: (t, context) =>
         assertBalanceInitializationFailureState(t, context, { skipSync: true }),
-    expectedLogs: ['Indexer sequence state is invalid.']
+    expectedLogs: ['Invalid transaction validity state.']
 }).performScenario();
 
 new TransactionValidityMismatchScenario({

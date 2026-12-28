@@ -2,7 +2,7 @@
 import b4a from 'b4a';
 import { v7 as uuidv7 } from 'uuid';
 import { setupAdminNetwork } from '../common/commonScenarioHelper.js';
-import { deriveIndexerSequenceState, eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
+import { deriveTxv, eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
 import { applyStateMessageFactory } from '../../../../../src/messages/state/applyStateMessageFactory.js';
 import { consensusMessageFactory } from '../../../../../src/messages/consensus/v1/consensusMessageFactory.js';
 import {
@@ -79,7 +79,7 @@ export async function setupSetEpochScenario(t) {
 
 async function initializeGenesisEpoch(context) {
     const adminNode = context.adminBootstrap;
-    const txValidity = await deriveIndexerSequenceState(adminNode.base);
+    const txValidity = await deriveTxv(adminNode.base);
     const configData = encodeVdfConfig({
         difficulty: uint32ToBuffer(VDF_DIFFICULTY),
         discriminantBitSize: uint16ToBuffer(VDF_DISCRIMINANT_SIZE)

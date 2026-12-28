@@ -83,6 +83,11 @@ test('StateApi preflights a paid whitelist operation without any apply mixins', 
     t.ok(view.snapshot.secondCall.returnValue.close.calledOnce);
     t.ok(base.append.calledOnce, 'a malformed counter blocks publication');
     t.alike(unsigned.get(wallet.address), adminBefore, 'failed preflight leaves the admin entry intact');
+
+    unsigned.set(EntryType.EPOCH_CURRENT, b4a.alloc(1));
+    await t.exception(() => state.appendWhitelist(payload), /Invalid TXV window/);
+    t.ok(view.snapshot.lastCall.returnValue.close.calledOnce);
+    t.ok(base.append.calledOnce, 'an invalid TXV window blocks publication');
 });
 
 test('Whitelist reads return null for missing keys and a copy for stored buffers', async t => {
@@ -487,9 +492,10 @@ test('A missing indexer sequence rejects only the current whitelist operation', 
     const first = await buildAppendWhitelistPayload(context, rejected.address);
     const next = await buildAppendWhitelistPayload(context, accepted.address);
     const start = base.view.core.length;
-    const sequence = sinon.stub(state, '_getIndexerSequenceStateApply').callThrough();
+    const readIndexers = sinon.stub().returns(base.system.indexers);
+    readIndexers.onFirstCall().returns(null);
+    const sequence = sinon.stub(base.system, 'indexers').get(readIndexers);
     const handler = sinon.spy(state, '_handleApplyAppendWhitelistOperation');
-    sequence.onFirstCall().resolves(null);
     try {
         await state.append([first, next]);
         t.alike((await Promise.all(handler.returnValues)).map(result => result.status), [Status.FAILURE, Status.SUCCESS]);

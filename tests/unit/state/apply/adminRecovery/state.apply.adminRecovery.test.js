@@ -227,7 +227,7 @@ new IndexerSequenceStateInvalidScenario({
     assertStateUnchanged: (t, context, _validPayload, _invalidPayload) =>
         assertAdminRecoveryFailureState(t, context, { skipSync: true }),
     applyInvalidPayload: applyWithIndexerSequenceFailure,
-    expectedLogs: ['Indexer sequence state is invalid.']
+    expectedLogs: ['Invalid transaction validity state.']
 }).performScenario();
 
 new TransactionValidityMismatchScenario({
