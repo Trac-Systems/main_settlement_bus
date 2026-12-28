@@ -9,8 +9,11 @@ test('epochs continue after signed indexer removals from three to two to one', a
         indexerCount: 3,
         timings: { epochSignatureTimeout: 10000, epochBackoffDelay: 100, indexerPendingRequestTimeout: 5000 },
     });
+    const { state } = network.proposer;
     for (let epoch = 1n; epoch <= 3n; epoch++) {
+        const before = await state.getTxvWindow();
         if (epoch > 1n) await network.removeIndexer(network.nodes[Number(4n - epoch)]);
+        t.alike(await state.getTxvWindow(), before, 'membership leaves the current and previous TXVs unchanged');
         const context = await network.proposer.state.getEpochAppenderSelectionContext();
         t.is(context.currentWriterKeys.length, Number(4n - epoch), 'the signed indexer membership shrinks');
         t.is(context.members.length, Number(4n - epoch), 'removed indexers are no longer voters');
@@ -25,6 +28,7 @@ test('epochs continue after signed indexer removals from three to two to one', a
             for (const node of network.nodes.slice(1)) await network.reconnect(network.proposer, node);
         }
         await assertSignedEpoch(t, network, { epoch });
+        t.alike(await state.getTxvWindow(), { current: await state.getEpoch(epoch), previous: before.current });
         await waitFor('round finishes after indexer removal', () => round.completed);
     }
 });

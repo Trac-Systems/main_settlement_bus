@@ -21,10 +21,16 @@ if (typeof globalThis.Bare !== 'undefined') {
         const msb = await createEpochReadApi(t, state, proposer.config);
         const appends = sinon.spy(proposer.operations, 'appendSetEpoch');
         const start = state.getSignedLength();
+        const checkTxv = async epoch => {
+            const txv = (await state.getEpoch(epoch)).toString('hex');
+            t.alike(await callEpochRpc(msb, '/v1/txv'), { status: 200, body: { txv } });
+        };
+        await checkTxv(0n);
 
         const first = network.startRound();
         await assertSignedEpoch(t, network);
         await waitFor('first epoch round completion', () => first.completed);
+        await checkTxv(1n);
 
         let transaction;
         await network.appendAdmin(async (factory, validity) => {
@@ -36,6 +42,7 @@ if (typeof globalThis.Bare !== 'undefined') {
             return transaction;
         });
         const txHash = transaction.bio.tx.toString('hex');
+        t.alike(transaction.bio.txv, await state.getEpoch(1n), 'the signed operation uses the raw epoch proof hash');
         await network.waitForReplication('ordinary transaction is signed', async () =>
             (await Promise.all(nodes.map(node => node.state.getSigned(txHash)))).every(Boolean)
         );
@@ -43,6 +50,7 @@ if (typeof globalThis.Bare !== 'undefined') {
         const second = network.startRound();
         await assertSignedEpoch(t, network, { epoch: 2n });
         await waitFor('second epoch round completion', () => second.completed);
+        await checkTxv(2n);
 
         const confirmed = await callEpochRpc(msb, '/v1/confirmed-length');
         t.is(confirmed.status, 200);
@@ -134,6 +142,9 @@ if (typeof globalThis.Bare !== 'undefined') {
         t.is(await state.getCurrentEpoch(), 0n, 'signed epoch has not advanced');
         const signedCurrent = await callEpochRpc(msb, '/v1/current-epoch');
         t.alike(signedCurrent, { status: 200, body: { current_epoch: '0' } });
+        t.alike(await callEpochRpc(msb, '/v1/txv'), {
+            status: 200, body: { txv: (await state.getEpoch(0n)).toString('hex') }
+        });
         const unsignedCurrent = await callEpochRpc(msb, '/v1/current-epoch?confirmed=false');
         t.alike(unsignedCurrent, { status: 200, body: { current_epoch: '1' } });
         t.ok(state.getUnsignedLength() > state.getSignedLength(), 'real unsigned view extends beyond signed history');
@@ -147,6 +158,7 @@ if (typeof globalThis.Bare !== 'undefined') {
         await network.reconnect(proposer, nodes[1]);
         await assertSignedEpoch(t, network);
         await waitFor('round completes after confirmation', () => round.completed);
+        t.alike(await callEpochRpc(msb, '/v1/txv'), { status: 200, body: { txv: hash } });
         for (const confirmed of [true, false]) {
             const current = await callEpochRpc(msb, `/v1/current-epoch?confirmed=${confirmed}`);
             t.alike(current, { status: 200, body: { current_epoch: '1' } });

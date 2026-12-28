@@ -350,7 +350,7 @@ export class MainSettlementBus extends ReadyResource {
     }
 
     async getTxv() {
-        const txv = await this.#state.getIndexerSequenceState();
+        const txv = await this.#state.getCurrentTxv();
         return txv.toString("hex");
     }
 
@@ -572,7 +572,7 @@ export class MainSettlementBus extends ReadyResource {
             );
         }
 
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
         const adminRecoveryMessage = await applyStateMessageFactory(this.#wallet, this.#config)
             .buildPartialAdminRecoveryMessage(
                 this.#wallet.address,
@@ -637,7 +637,7 @@ export class MainSettlementBus extends ReadyResource {
                     await fileUtils.createWhitelistEntryFile([], migrationNumber, WHITELIST_MIGRATION_DIR);
                 }
 
-                const txv = await this.#state.getIndexerSequenceState();
+                const txv = await this.#state.getCurrentTxv();
                 const message = await applyStateMessageFactory(this.#wallet, this.#config)
                     .buildCompleteAppendWhitelistMessage(this.#wallet.address, address, txv);
                 const receipt = {
@@ -726,7 +726,7 @@ export class MainSettlementBus extends ReadyResource {
                 throw new Error(`Cannot add writer role - insufficient balance. Required: ${bigIntToDecimalString(requiredBalance)}, Available: ${bigIntToDecimalString(nodeBalance)}`);
             }
 
-            const txValidity = await this.#state.getIndexerSequenceState();
+            const txValidity = await this.#state.getCurrentTxv();
 
             const assembledMessage = await applyStateMessageFactory(this.#wallet, this.#config)
                 .buildPartialAddWriterMessage(
@@ -761,7 +761,7 @@ export class MainSettlementBus extends ReadyResource {
             throw new Error(`Cannot remove writer role - insufficient balance. Required: ${bigIntToDecimalString(requiredBalance)}, Available: ${bigIntToDecimalString(nodeBalance)}`);
         }
 
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
         const assembledMessage = await applyStateMessageFactory(this.#wallet, this.#config)
             .buildPartialRemoveWriterMessage(
                 this.#wallet.address,
@@ -835,7 +835,7 @@ export class MainSettlementBus extends ReadyResource {
                     `Can not request indexer role for: ${addressToUpdate} - node is not whitelisted, not a writer or already an indexer.`
                 );
             }
-            const txValidity = await this.#state.getIndexerSequenceState();
+            const txValidity = await this.#state.getCurrentTxv();
 
             const assembledAddIndexerMessage = await applyStateMessageFactory(this.#wallet, this.#config)
                 .buildCompleteAddIndexerMessage(
@@ -856,7 +856,7 @@ export class MainSettlementBus extends ReadyResource {
                     `Can not remove indexer role for: ${addressToUpdate} - node is not an indexer or address is not in indexers list.`
                 );
             }
-            const txValidity = await this.#state.getIndexerSequenceState();
+            const txValidity = await this.#state.getCurrentTxv();
             const assembledRemoveIndexerMessage = await applyStateMessageFactory(this.#wallet, this.#config)
                 .buildCompleteRemoveIndexerMessage(
                     this.#wallet.address,
@@ -903,7 +903,7 @@ export class MainSettlementBus extends ReadyResource {
                 `Can not ban writer with address: ${addressToBan} - node is not whitelisted or is an indexer.`
             );
         }
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
         const assembledBanValidatorMessage = await applyStateMessageFactory(this.#wallet, this.#config)
             .buildCompleteBanWriterMessage(
                 this.#wallet.address,
@@ -983,7 +983,7 @@ export class MainSettlementBus extends ReadyResource {
             throw new Error(`Insufficient balance to cover deployment fee. Required: ${bigIntToDecimalString(feeBigInt)}, Available: ${bigIntToDecimalString(senderBalance)}`);
         }
 
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
 
         const payload = await applyStateMessageFactory(this.#wallet, this.#config)
             .buildPartialBootstrapDeploymentMessage(
@@ -1053,7 +1053,7 @@ export class MainSettlementBus extends ReadyResource {
             throw new Error("Insufficient balance for transfer + fee");
         }
 
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
         const payload = await applyStateMessageFactory(this.#wallet, this.#config)
             .buildPartialTransferOperationMessage(
                 this.#wallet.address,
@@ -1129,7 +1129,7 @@ export class MainSettlementBus extends ReadyResource {
         const migrationNumber = await fileUtils.getNextMigrationNumber();
         await fileUtils.createMigrationEntryFile(addressBalancePair, migrationNumber);
 
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
 
         let messages = [];
 
@@ -1210,7 +1210,7 @@ export class MainSettlementBus extends ReadyResource {
         if (!this.#state.writingKey) {
             throw new Error("Can not initialize an admin - writing key is not initialized.");
         }
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
 
 
         const payload = await applyStateMessageFactory(this.#wallet, this.#config)
@@ -1250,7 +1250,7 @@ export class MainSettlementBus extends ReadyResource {
 
         const encodedConsensusConfig = this.#validateAndEncodeConsensusConfig(consensusConfig);
 
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
         const payload = await applyStateMessageFactory(this.#wallet, this.#config)
             .buildCompleteSetGenesisEpochMessage(
                 this.#wallet.address,
@@ -1280,7 +1280,7 @@ export class MainSettlementBus extends ReadyResource {
 
         const encodedConsensusConfig = this.#validateAndEncodeConsensusConfig(consensusConfig);
 
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
         const payload = await applyStateMessageFactory(this.#wallet, this.#config)
             .buildCompleteSetConsensusConfigMessage(
                 this.#wallet.address,

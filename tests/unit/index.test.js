@@ -51,7 +51,7 @@ async function loadMainSettlementBus({ files = {} } = {}) {
                     discriminantBitSize: 2048,
                 }
             });
-            this.getIndexerSequenceState = sinon.stub().resolves(b4a.from('11'.repeat(32), 'hex'));
+            this.getCurrentTxv = sinon.stub().resolves(b4a.from('11'.repeat(32), 'hex'));
             this.append = sinon.stub().resolves();
             this.isWritable = sinon.stub().returns(false);
             this.isIndexer = sinon.stub().returns(false);
@@ -209,7 +209,7 @@ if (isBareRuntime) {
         t.alike(files.appendWhitelistAddress.args.map(([address]) => address), [first, third]);
         t.ok(errors.calledWithMatch('bad-address'));
         t.ok(errors.calledWithMatch(`${second}. The admin account cannot pay the fee.`));
-        t.is(state.getIndexerSequenceState.callCount, 3);
+        t.is(state.getCurrentTxv.callCount, 3);
         t.ok(state.getWhitelistOutcome.firstCall.calledBefore(files.appendWhitelistAddress.firstCall));
         t.ok(state.append.notCalled);
     });
@@ -416,12 +416,12 @@ if (isBareRuntime) {
 
         loaded.state.getAdminEntry.resolves(adminEntryFor(wallet, loaded.state));
         loaded.state.getSigned.resolves(null);
-        loaded.state.getIndexerSequenceState.resolves(txValidity);
+        loaded.state.getCurrentTxv.resolves(txValidity);
 
         await msb.handleEpochGenesisInitialization(validGenesisConsensusConfig());
 
         t.ok(loaded.state.getSignedConsensusConfig.calledOnce);
-        t.ok(loaded.state.getIndexerSequenceState.calledOnce);
+        t.ok(loaded.state.getCurrentTxv.calledOnce);
         t.ok(loaded.state.append.calledOnce);
 
         const encodedPayload = loaded.state.append.firstCall.args[0];
@@ -579,7 +579,7 @@ if (isBareRuntime) {
             errorMessageIncludes('VDF difficulty must be a positive unsigned 32-bit integer.')
         );
 
-        t.ok(loaded.state.getIndexerSequenceState.notCalled);
+        t.ok(loaded.state.getCurrentTxv.notCalled);
         t.ok(loaded.state.append.notCalled);
 
         await msb.close();
@@ -604,7 +604,7 @@ if (isBareRuntime) {
             errorMessageIncludes('VDF discriminant bit size must be one of: 1024, 2048, 4096.')
         );
 
-        t.ok(loaded.state.getIndexerSequenceState.notCalled);
+        t.ok(loaded.state.getCurrentTxv.notCalled);
         t.ok(loaded.state.append.notCalled);
 
         await msb.close();
@@ -642,7 +642,7 @@ if (isBareRuntime) {
             await t.exception(() => msb.handleEpochGenesisInitialization(invalidConfig));
         }
 
-        t.ok(loaded.state.getIndexerSequenceState.notCalled);
+        t.ok(loaded.state.getCurrentTxv.notCalled);
         t.ok(loaded.state.append.notCalled);
 
         await msb.close();
@@ -674,7 +674,7 @@ if (isBareRuntime) {
         );
 
         t.ok(loaded.state.append.notCalled);
-        t.ok(loaded.state.getIndexerSequenceState.notCalled);
+        t.ok(loaded.state.getCurrentTxv.notCalled);
 
         await msb.close();
     });
@@ -692,12 +692,12 @@ if (isBareRuntime) {
         await msb.ready();
 
         loaded.state.getAdminEntry.resolves(adminEntryFor(wallet, loaded.state));
-        loaded.state.getIndexerSequenceState.resolves(txValidity);
+        loaded.state.getCurrentTxv.resolves(txValidity);
 
         await msb.handleSetConsensusConfig(validConsensusConfig());
 
         t.ok(loaded.state.requireSignedConsensusConfig.notCalled);
-        t.ok(loaded.state.getIndexerSequenceState.calledOnce);
+        t.ok(loaded.state.getCurrentTxv.calledOnce);
         t.ok(loaded.state.append.calledOnce);
 
         const encodedPayload = loaded.state.append.firstCall.args[0];
@@ -819,7 +819,7 @@ if (isBareRuntime) {
         }
 
         t.ok(loaded.state.requireSignedConsensusConfig.notCalled);
-        t.ok(loaded.state.getIndexerSequenceState.notCalled);
+        t.ok(loaded.state.getCurrentTxv.notCalled);
         t.ok(loaded.state.append.notCalled);
 
         await msb.close();
@@ -867,7 +867,7 @@ if (isBareRuntime) {
         }
 
         t.ok(loaded.state.requireSignedConsensusConfig.notCalled);
-        t.ok(loaded.state.getIndexerSequenceState.notCalled);
+        t.ok(loaded.state.getCurrentTxv.notCalled);
         t.ok(loaded.state.append.notCalled);
 
         await msb.close();
