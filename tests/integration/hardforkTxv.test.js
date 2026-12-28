@@ -1,0 +1,304 @@
+import test from 'brittle';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import Autobase from 'autobase';
+import Corestore from 'corestore';
+import { createForkPlan } from '../../scripts/hardfork/legacy.js';
+import { findLegacyCommit, root } from '../../scripts/hardfork/legacySource.mjs';
+import { ForkExecutor } from '../../src/core/hardfork/ForkExecutor.js';
+import HF001 from '../../src/core/hardfork/forks/HF001.js';
+import { encodeApplyOperation, safeDecodeApplyOperation } from '../../src/codecs/apply/applyOperationCodec.js';
+import { applyStateMessageFactory } from '../../src/messages/state/applyStateMessageFactory.js';
+import PartialTransferValidator from '../../src/core/network/protocols/validators/shared/validators/PartialTransferValidator.js';
+import { createBroadcastTransactionOperationStrategies } from '../../src/core/network/protocols/validators/v1/handlers/broadcastTransaction/BroadcastTransactionOperationStrategies.js';
+import { sanitizeDecodedPartialTransaction } from '../../src/core/network/protocols/validators/v1/handlers/broadcastTransaction/BroadcastTransactionPayloadUtils.js';
+import TransactionPoolService, { TransactionPoolExpiredError } from '../../src/core/network/services/TransactionPoolService.js';
+import TransactionCommitService from '../../src/core/network/services/TransactionCommitService.js';
+import { NetworkResultCode, OperationType } from '../../src/utils/constants.js';
+import { bufferToBigInt } from '../../src/utils/amountSerialization.js';
+import { $TNK } from '../../src/core/state/utils/balance.js';
+import { FEE } from '../../src/core/state/utils/transaction.js';
+import { createWallet, replicate, sync } from '../helpers/autobaseTestHelpers.js';
+import { overrideConfig } from '../helpers/config.js';
+import { loadLegacyRelease, loadRelease } from '../helpers/hardfork.js';
+import { expectSharedValidatorError } from '../unit/network/utils/sharedValidatorTestUtils.js';
+import { buildSetGenesisEpochPayload } from '../unit/state/apply/setGenesisEpoch/setGenesisEpochScenarioHelpers.js';
+import { buildSetEpochPayload } from '../unit/state/apply/setEpoch/setEpochScenarioHelpers.js';
+
+const genesisOptions = { difficulty: 1, discriminantBitSize: 1024 };
+
+test('HF001 | builder requires an explicit local source and an HF001 plan', async t => {
+    const directory = await t.tmp();
+    const plan = join(directory, 'plan.json');
+    const output = join(directory, 'bridge');
+    await writeFile(plan, JSON.stringify({ forkId: 2, previousFork: 1 }));
+    const commit = findLegacyCommit('HEAD');
+    const build = (...args) => execFileSync(process.execPath, [
+        'scripts/hardfork/build-bridge.mjs', '--plan', plan, '--output', output, ...args
+    ], { cwd: root, stdio: 'pipe', env: { ...process.env, MSB_LEGACY_REF: commit } });
+
+    t.exception(() => build(), /Usage: .*--from/);
+    t.exception(() => build('--from', 'HEAD~1'), /release tag or a full commit SHA/);
+    t.exception(() => build('--from', 'missing-hf001-fixture'), /unavailable locally/);
+    t.exception(() => build('--from', commit), /Expected a pre-genesis HF001 plan/);
+    t.absent(existsSync(output), 'invalid input leaves no partial release');
+});
+
+async function setupNetwork(t) {
+    const peers = [];
+    for (let i = 0; i < 4; i++) {
+        peers.push({ store: new Corestore(await t.tmp()), wallet: await createWallet() });
+    }
+    const [adminBootstrap, first, second, validator] = peers;
+    const indexers = [adminBootstrap, first, second];
+    const config = overrideConfig({
+        bootstrap: await Autobase.getLocalKey(adminBootstrap.store),
+        confirmationStallTimeout: 0,
+        enableTxApplyLogs: false
+    });
+    let disconnect;
+    let bases;
+
+    async function close() {
+        await disconnect?.();
+        disconnect = null;
+        await Promise.all(peers.map(peer => peer.state?.close()));
+    }
+
+    t.teardown(async () => {
+        await close();
+        await Promise.all(peers.map(peer => peer.store.close()));
+    }, { force: true });
+
+    async function open(State) {
+        await close();
+        for (const peer of peers) {
+            peer.state = new State(peer.store.session(), peer.wallet, config);
+            peer.base = peer.state.base;
+            // Drive acknowledgements explicitly so the fork plan stays fixed across restarts.
+            peer.base._ackInterval = 0;
+            peer.base._ackThreshold = 0;
+        }
+        await Promise.all(peers.map(peer => peer.state.ready()));
+        bases = peers.map(peer => peer.base);
+        disconnect = replicate(bases);
+        await sync(bases);
+    }
+
+    async function append(peer, payload) {
+        await peer.base.append(payload);
+        await sync(bases);
+    }
+
+    async function confirm() {
+        await sync(bases);
+        for (let round = 0; round < 4; round++) {
+            for (const peer of indexers) {
+                if (peer.base.writable) await append(peer, null);
+            }
+        }
+    }
+
+    return { peers, adminBootstrap, indexers, validator, config, open, append, confirm };
+}
+
+async function initializeLegacyNetwork(network, legacy, sender, recipient) {
+    const { peers, adminBootstrap: admin, indexers, config, append, confirm } = network;
+    const factory = wallet => legacy.applyStateMessageFactory(wallet, config);
+    const submit = operation => append(admin, legacy.safeEncodeApplyOperation(operation));
+    const address = admin.wallet.address;
+    await append(admin, null);
+    const txv = await admin.state.getIndexerSequenceState();
+    await submit(await factory(admin.wallet).buildCompleteAddAdminMessage(address, admin.base.local.key, txv));
+
+    const writers = peers.slice(1);
+    for (const wallet of [...writers.map(peer => peer.wallet), sender, recipient]) {
+        await submit(await factory(admin.wallet).buildCompleteBalanceInitializationMessage(
+            address, wallet.address, $TNK(100n), txv
+        ));
+    }
+    for (const { wallet, base } of writers) {
+        await submit(await factory(admin.wallet).buildCompleteAppendWhitelistMessage(address, wallet.address, txv));
+        const { address: requester, rao } = await factory(wallet).buildPartialAddWriterMessage(
+            wallet.address, base.local.key, txv, 'buffer'
+        );
+        await submit(await factory(admin.wallet).buildCompleteAddWriterMessage(
+            requester, rao.tx, rao.txv, rao.iw, rao.in, rao.is
+        ));
+    }
+    for (const peer of indexers.slice(1)) {
+        await submit(await factory(admin.wallet).buildCompleteAddIndexerMessage(
+            address, peer.wallet.address, await admin.state.getIndexerSequenceState()
+        ));
+        await confirm();
+    }
+}
+
+async function upgrade(t, legacy, network) {
+    const { peers, adminBootstrap: admin, config, open, append, confirm } = network;
+    const plan = await createForkPlan(admin.base, config);
+    t.is(plan.indexers.length, 3, 'three indexers at the fork point');
+    for (const peer of peers.slice(1)) {
+        t.alike(await createForkPlan(peer.base, config), plan, 'peers agree on the fork plan');
+    }
+
+    const { BridgeState, signForkPlan, createForkCheckpoint } = await legacy.loadBridge(plan);
+    await open(BridgeState);
+    const operation = await signForkPlan(admin.base, config, plan, admin.wallet);
+    const executor = new ForkExecutor(HF001);
+    t.alike(operation, await executor.signPlan(admin.base, config, plan, admin.wallet),
+        'the bridge and the shared executor sign the same HF001 operation');
+    await append(admin, operation);
+    await confirm();
+    const length = admin.base.signedLength;
+    const checkpoint = await createForkCheckpoint(admin.base, plan, length);
+    for (const peer of peers.slice(1)) {
+        t.alike(await createForkCheckpoint(peer.base, plan, length), checkpoint, 'peers agree on HF001');
+    }
+    await open(await loadRelease(config, [{ ...HF001, checkpoint }]));
+}
+
+function transferRequest(partial, encode) {
+    return { bytes: encode(partial), hash: partial.tro.tx.toString('hex'), signature: partial.tro.is };
+}
+
+async function completeTransfer(t, peer, config, request) {
+    const strategies = createBroadcastTransactionOperationStrategies({
+        partialTransferValidator: new PartialTransferValidator(peer.state, peer.wallet.address, config),
+        createApplyStateMessageFactory: () => applyStateMessageFactory(peer.wallet, config)
+    });
+    const partial = safeDecodeApplyOperation(request.bytes);
+    sanitizeDecodedPartialTransaction(partial);
+    const complete = await strategies.get(OperationType.TRANSFER).build(partial);
+    t.is(complete.tro.tx.toString('hex'), request.hash, 'validator preserves the user transaction hash');
+    t.alike(complete.tro.is, request.signature, 'validator preserves the user signature');
+    return encodeApplyOperation(complete);
+}
+
+async function assertWindow(t, network, epoch, current, previous) {
+    for (const { state } of network.peers) {
+        t.is(await state.getCurrentEpoch(), epoch);
+        t.alike(await state.getCurrentTxv(), current);
+        t.alike(await state.getTxvWindow(), { current, previous });
+    }
+}
+
+async function signedHashes(base) {
+    return {
+        system: await base.system.core.treeHash(base.signedLength),
+        view: await base.view.core.treeHash(base.view.core.signedLength)
+    };
+}
+
+test('HF001 | transfers signed before the upgrade survive genesis and expire at epoch 1', async t => {
+    const legacy = await loadLegacyRelease(await t.tmp());
+    t.comment(`Legacy source is trac-msb ${legacy.version} at ${legacy.commit}`);
+    const network = await setupNetwork(t);
+    const { adminBootstrap: admin, validator, config, peers, append, confirm } = network;
+    const sender = await createWallet();
+    const recipient = await createWallet();
+    await network.open(legacy.LegacyState);
+    await initializeLegacyNetwork(network, legacy, sender, recipient);
+    const legacyTxv = await admin.state.getIndexerSequenceState();
+    const sign = () => legacy.applyStateMessageFactory(sender, config).buildPartialTransferOperationMessage(
+        sender.address, recipient.address, $TNK(1n), legacyTxv, 'buffer'
+    );
+    const { address, tro } = await sign();
+    const transfer = await legacy.applyStateMessageFactory(validator.wallet, config).buildCompleteTransferOperationMessage(
+        address, tro.tx, tro.txv, tro.in, tro.to, tro.am, tro.is
+    );
+    const original = legacy.safeEncodeApplyOperation(transfer);
+    await append(validator, original);
+    await confirm();
+    t.alike(await admin.state.getSigned(tro.tx.toString('hex')), original, 'transfer signed before HF001');
+
+    // Keep distinct user-signed bytes offline. Only the validator signs after the upgrade.
+    const signLegacy = async () => transferRequest(await sign(), legacy.safeEncodeApplyOperation);
+    const beforeGenesis = await signLegacy();
+    const atGenesis = await signLegacy();
+    const inEpochZero = await signLegacy();
+    const queued = await signLegacy();
+    const late = await signLegacy();
+    const validatorBefore = await admin.state.getNodeEntry(validator.wallet.address);
+
+    await upgrade(t, legacy, network);
+    await assertWindow(t, network, null, legacyTxv, null);
+    const validate = request => completeTransfer(t, validator, config, request);
+    const before = await validate(beforeGenesis);
+    await append(validator, before);
+    await confirm();
+    t.alike(await admin.state.getSigned(beforeGenesis.hash), before, 'legacy TXV works after HF001');
+
+    // Both operations must be signed by the same writer to share an Autobase batch.
+    const init = await buildSetGenesisEpochPayload(network, genesisOptions);
+    const immediate = await completeTransfer(t, admin, config, atGenesis);
+    await append(admin, [init, immediate]);
+    await confirm();
+    const genesis = await admin.state.getEpoch(0n);
+    t.ok(genesis && !genesis.equals(legacyTxv), 'genesis issues a new TXV');
+    await assertWindow(t, network, 0n, genesis, legacyTxv);
+    await t.exception(() => createForkPlan(admin.base, config), /Genesis already initialized/);
+    t.alike(await admin.state.getSigned(atGenesis.hash), immediate, 'legacy TXV survives the genesis batch');
+
+    // Run the same pool worker on either side of the epoch boundary without a timer.
+    const commits = new TransactionCommitService(config);
+    const pool = new TransactionPoolService(validator.state, validator.wallet.address, commits, config);
+    t.teardown(() => commits.close(), { force: true });
+    const during = await validate(inEpochZero);
+    const published = commits.registerPendingCommit(inEpochZero.hash);
+    pool.addTransaction(inEpochZero.hash, during);
+    await pool.worker(() => {});
+    const receipt = await published;
+    t.alike(receipt.completeTx, during);
+    t.ok(receipt.proof?.length, 'validator returns a publication proof in epoch 0');
+    await confirm();
+    t.alike(await admin.state.getSigned(inEpochZero.hash), during, 'first submission in epoch 0 succeeds');
+
+    const control = transferRequest(await applyStateMessageFactory(sender, config).buildPartialTransferOperationMessage(
+        sender.address, recipient.address, $TNK(1n), genesis, 'buffer'
+    ), encodeApplyOperation);
+    const epochOne = await buildSetEpochPayload(network, {
+        epoch: 1n,
+        approverNodes: network.indexers.slice(1),
+        vdfDifficulty: genesisOptions.difficulty,
+        vdfDiscriminantSize: genesisOptions.discriminantBitSize
+    });
+    const delayed = await validate(queued);
+    const pending = commits.registerPendingCommit(queued.hash).catch(error => error);
+    pool.addTransaction(queued.hash, delayed);
+    t.ok(pool.hasTransaction(queued.hash), 'validator queues a legacy transfer in epoch 0');
+
+    await append(admin, epochOne);
+    await confirm();
+    const first = await admin.state.getEpoch(1n);
+    t.ok(first && !first.equals(genesis), 'epoch 1 issues a new TXV');
+    await assertWindow(t, network, 1n, first, genesis);
+
+    const length = validator.base.local.length;
+    await expectSharedValidatorError(t, () => validate(late), NetworkResultCode.RESULT_CODE_TX_EXPIRED);
+    await pool.worker(() => {});
+    t.ok((await pending) instanceof TransactionPoolExpiredError, 'queued transfer expires before publication');
+    t.absent(pool.hasTransaction(queued.hash));
+    t.is(validator.base.local.length, length, 'expired transfers never reach the writer log');
+
+    const valid = await validate(control);
+    await append(validator, valid);
+    await confirm();
+    t.alike(await admin.state.getSigned(control.hash), valid, 'a genesis TXV still works in epoch 1');
+    const hashes = await signedHashes(admin.base);
+    for (const { state, base } of peers) {
+        t.alike(await signedHashes(base), hashes, 'signed system and view agree');
+        t.alike(await state.getSigned(tro.tx.toString('hex')), original, 'pre-fork transfer is preserved');
+        t.is(await state.getSigned(late.hash), null);
+        t.is(await state.getSigned(queued.hash), null);
+        const writer = await state.getNodeEntry(validator.wallet.address);
+        t.ok(writer.isWriter && !writer.isIndexer);
+        t.alike(writer.stakedBalance, validatorBefore.stakedBalance, 'no validator penalty');
+        const from = await state.getNodeEntry(sender.address);
+        const to = await state.getNodeEntry(recipient.address);
+        t.is(bufferToBigInt(from.balance), bufferToBigInt($TNK(95n)) - 5n * bufferToBigInt(FEE));
+        t.alike(to.balance, $TNK(105n), 'exactly five transfers settled');
+    }
+});
