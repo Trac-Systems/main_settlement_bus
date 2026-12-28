@@ -2,6 +2,7 @@ import {NetworkResultCode} from "../../../../../../../utils/constants.js";
 import {V1ProtocolError} from "../../V1ProtocolError.js";
 import {
     TransactionPoolAlreadyQueuedError,
+    TransactionPoolExpiredError,
     TransactionPoolFullError,
     TransactionPoolInvalidIncomingDataError,
     TransactionPoolMissingCommitReceiptError,
@@ -61,6 +62,10 @@ export function mapTransactionEnqueueError(error) {
 }
 
 export function mapPendingCommitResolutionError(error) {
+    if (error instanceof TransactionPoolExpiredError) {
+        return new V1ProtocolError(NetworkResultCode.RESULT_CODE_TX_EXPIRED, error.message);
+    }
+
     if (error instanceof TransactionPoolProofUnavailableError) {
         const protocolError = new V1ProtocolError(
             NetworkResultCode.RESULT_CODE_TX_ACCEPTED_PROOF_UNAVAILABLE,

@@ -4,6 +4,8 @@ import SchedulableService from '../../../utils/scheduler/SchedulableService.js';
 import Denque from "denque";
 import b4a from "b4a";
 
+export class TransactionPoolExpiredError extends Error {}
+
 export class TransactionPoolProofUnavailableError extends Error {
     constructor(txHash, blockNumber, reason = 'unknown', timestamp = 0) {
         const timestampValue = timestamp instanceof Date ? timestamp.getTime() : timestamp;
@@ -108,7 +110,7 @@ class TransactionPoolService extends SchedulableService {
         const encodedBatch = batchItems.map(item => item.encodedTx);
         const batchTxHashes = batchItems.map(item => item.txHash);
         try {
-            const receipts = await this.#state.appendWithProofOfPublication(encodedBatch, batchTxHashes);
+            const receipts = await this.#state.appendWithProofOfPublication(encodedBatch, batchTxHashes, { checkTxv: true });
 
             const receiptsByHash = new Map();
             for (const receipt of receipts) {
@@ -122,6 +124,13 @@ class TransactionPoolService extends SchedulableService {
                     this.#transactionCommitService.rejectPendingCommit(
                         item.txHash,
                         new TransactionPoolMissingCommitReceiptError(item.txHash)
+                    );
+                    continue;
+                }
+
+                if (receipt.expired) {
+                    this.#transactionCommitService.rejectPendingCommit(
+                        item.txHash, new TransactionPoolExpiredError('Transaction has expired.')
                     );
                     continue;
                 }

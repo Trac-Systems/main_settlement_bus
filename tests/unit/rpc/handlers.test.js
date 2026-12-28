@@ -22,7 +22,8 @@ import {
     handleTxv,
     handleUnconfirmedLength,
 } from '../../../rpc/handlers.js';
-import { OperationType } from '../../../src/utils/constants.js';
+import { NetworkResultCode, OperationType } from '../../../src/utils/constants.js';
+import { V1ProtocolError } from '../../../src/core/network/protocols/validators/v1/V1ProtocolError.js';
 import { v1Routes } from '../../../rpc/routes/v1.js';
 
 const lockId = 'ab'.repeat(32);
@@ -355,4 +356,14 @@ test('RPC bulk payload lookup de-duplicates hashes before querying MSB', async t
     await new Promise(resolve => setTimeout(resolve, 0));
     t.is(ctx.responses[0].status, 200);
     t.alike(msb.fetchBulkTxPayloads.firstCall.args[0], [txHash]);
+});
+
+test('RPC returns HTTP 400 for TX_EXPIRED on both generic and HTLC broadcasts', async t => {
+    const expired = new V1ProtocolError(NetworkResultCode.RESULT_CODE_TX_EXPIRED, 'Expired at validator');
+    const msb = { broadcastTransaction: sinon.stub().rejects(expired), htlcLock: sinon.stub().rejects(expired) };
+    const transfer = { type: OperationType.TRANSFER, address, tro: { tx: txHash } };
+    const lock = { type: OperationType.HTLC_LOCK, address, hlo: { tx: txHash } };
+    const expected = [{ status: 400, body: { error: 'Transaction has expired.' } }];
+    t.alike((await submitBroadcast(msb, transfer)).responses, expected);
+    t.alike((await submit(handleHtlcLock, msb, '/v1/htlc', lock)).responses, expected);
 });
