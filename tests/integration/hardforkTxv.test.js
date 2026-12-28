@@ -58,13 +58,15 @@ async function setupNetwork(t) {
         confirmationStallTimeout: 0,
         enableTxApplyLogs: false
     });
+    let online = [];
     let disconnect;
     let bases;
 
     async function close() {
         await disconnect?.();
         disconnect = null;
-        await Promise.all(peers.map(peer => peer.state?.close()));
+        await Promise.all(online.map(peer => peer.state?.close()));
+        online = [];
     }
 
     t.teardown(async () => {
@@ -72,18 +74,19 @@ async function setupNetwork(t) {
         await Promise.all(peers.map(peer => peer.store.close()));
     }, { force: true });
 
-    async function open(State) {
+    async function open(State, participants = peers) {
         await close();
-        for (const peer of peers) {
+        online = participants;
+        for (const peer of online) {
             peer.state = new State(peer.store.session(), peer.wallet, config);
             peer.base = peer.state.base;
             // Drive acknowledgements explicitly so the fork plan stays fixed across restarts.
             peer.base._ackInterval = 0;
             peer.base._ackThreshold = 0;
         }
-        await Promise.all(peers.map(peer => peer.state.ready()));
-        bases = peers.map(peer => peer.base);
-        disconnect = replicate(bases);
+        await Promise.all(online.map(peer => peer.state.ready()));
+        bases = online.map(peer => peer.base);
+        if (bases.length > 1) disconnect = replicate(bases);
         await sync(bases);
     }
 
@@ -95,8 +98,8 @@ async function setupNetwork(t) {
     async function confirm() {
         await sync(bases);
         for (let round = 0; round < 4; round++) {
-            for (const peer of indexers) {
-                if (peer.base.writable) await append(peer, null);
+            for (const peer of online) {
+                if (peer.base.isIndexer && peer.base.writable) await append(peer, null);
             }
         }
     }
@@ -136,16 +139,19 @@ async function initializeLegacyNetwork(network, legacy, sender, recipient) {
     }
 }
 
-async function upgrade(t, legacy, network) {
+async function upgrade(t, legacy, network, { adminOnly = false } = {}) {
     const { peers, adminBootstrap: admin, config, open, append, confirm } = network;
+    const participants = adminOnly ? [admin] : peers;
+    if (adminOnly) await open(legacy.LegacyState, participants);
     const plan = await createForkPlan(admin.base, config);
-    t.is(plan.indexers.length, 3, 'three indexers at the fork point');
-    for (const peer of peers.slice(1)) {
+    const signers = adminOnly ? [admin] : network.indexers;
+    t.alike(plan.indexers, signers.map(peer => peer.base.local.key.toString('hex')), 'planned indexer order');
+    for (const peer of participants.slice(1)) {
         t.alike(await createForkPlan(peer.base, config), plan, 'peers agree on the fork plan');
     }
 
     const { BridgeState, signForkPlan, createForkCheckpoint } = await legacy.loadBridge(plan);
-    await open(BridgeState);
+    await open(BridgeState, participants);
     const operation = await signForkPlan(admin.base, config, plan, admin.wallet);
     const executor = new ForkExecutor(HF001);
     t.alike(operation, await executor.signPlan(admin.base, config, plan, admin.wallet),
@@ -154,10 +160,19 @@ async function upgrade(t, legacy, network) {
     await confirm();
     const length = admin.base.signedLength;
     const checkpoint = await createForkCheckpoint(admin.base, plan, length);
-    for (const peer of peers.slice(1)) {
+    t.alike(checkpoint.indexers, plan.indexers, 'checkpoint preserves the fork membership');
+    t.is(checkpoint.view.hash, plan.view.hash, 'fork preserves the signed MSB view');
+    if (adminOnly) {
+        t.ok(peers.slice(1).every(peer => peer.state.closed), 'only the admin was online through checkpoint creation');
+        // Returning writers catch up on the same bridge before any 0.3.x operations.
+        await open(BridgeState);
+    }
+    for (const peer of peers) {
         t.alike(await createForkCheckpoint(peer.base, plan, length), checkpoint, 'peers agree on HF001');
     }
-    await open(await loadRelease(config, [{ ...HF001, checkpoint }]));
+    const State = await loadRelease(config, [{ ...HF001, checkpoint }]);
+    await open(State);
+    return State;
 }
 
 function transferRequest(partial, encode) {
@@ -191,6 +206,100 @@ async function signedHashes(base) {
         view: await base.view.core.treeHash(base.view.core.signedLength)
     };
 }
+
+function buildFirstEpoch(network) {
+    return buildSetEpochPayload(network, {
+        epoch: 1n,
+        approverNodes: network.indexers.slice(1),
+        vdfDifficulty: genesisOptions.difficulty,
+        vdfDiscriminantSize: genesisOptions.discriminantBitSize
+    });
+}
+
+async function assertMembership(t, network, keys) {
+    for (const { base, state, wallet } of network.peers) {
+        t.is(base.view.core.signedLength, base.view.core.length, 'membership change is signed');
+        t.is(base.system.pendingIndexers.length, 0, 'no pending promotions');
+        t.alike(base.system.indexers.map(entry => entry.key), keys, 'ordered indexer keys');
+        t.is(base.core.manifest.quorum, Math.floor(keys.length / 2) + 1, 'Autobase quorum');
+        const node = await state.getNodeEntry(wallet.address);
+        t.ok(node.isWriter && node.wk.equals(base.local.key), 'writer registration preserved');
+        t.is(node.isIndexer, keys.some(key => key.equals(node.wk)), 'MSB role matches Autobase');
+    }
+}
+
+test('HF001 | 3 → 1 → 3 indexers restore the original TXV after an isolated admin fork', async t => {
+    const legacy = await loadLegacyRelease(await t.tmp());
+    t.comment(`Legacy source is trac-msb ${legacy.version} at ${legacy.commit}`);
+    const network = await setupNetwork(t);
+    const { adminBootstrap: admin, indexers, validator, config, open, append, confirm } = network;
+    const sender = await createWallet();
+    const recipient = await createWallet();
+    await open(legacy.LegacyState);
+    await initializeLegacyNetwork(network, legacy, sender, recipient);
+
+    const keys = indexers.map(peer => peer.base.local.key);
+    const originalTxv = await admin.state.getIndexerSequenceState();
+    await assertMembership(t, network, keys);
+    const signTransfer = (factory, txv) => factory(sender, config).buildPartialTransferOperationMessage(
+        sender.address, recipient.address, $TNK(1n), txv, 'buffer'
+    );
+    const held = transferRequest(await signTransfer(legacy.applyStateMessageFactory, originalTxv), legacy.safeEncodeApplyOperation);
+    const validate = request => completeTransfer(t, validator, config, request);
+
+    // Both remaining indexers must be online to confirm the second removal.
+    const legacyMessages = legacy.applyStateMessageFactory(admin.wallet, config);
+    for (let i = indexers.length - 1; i > 0; i--) {
+        const remove = await legacyMessages.buildCompleteRemoveIndexerMessage(
+            admin.wallet.address, indexers[i].wallet.address, await admin.state.getIndexerSequenceState()
+        );
+        await append(admin, legacy.safeEncodeApplyOperation(remove));
+        await confirm();
+        await assertMembership(t, network, keys.slice(0, i));
+    }
+
+    const adminTxv = await admin.state.getIndexerSequenceState();
+    t.absent(adminTxv.equals(originalTxv), 'changing membership changes pre-genesis TXV');
+    const State = await upgrade(t, legacy, network, { adminOnly: true });
+    await assertMembership(t, network, keys.slice(0, 1));
+    await assertWindow(t, network, null, adminTxv, null);
+
+    const messages = applyStateMessageFactory(admin.wallet, config);
+    for (let i = 1; i < indexers.length; i++) {
+        const add = await messages.buildCompleteAddIndexerMessage(
+            admin.wallet.address, indexers[i].wallet.address, await admin.state.getCurrentTxv()
+        );
+        await append(admin, encodeApplyOperation(add));
+        await confirm();
+        await assertMembership(t, network, keys.slice(0, i + 1));
+    }
+
+    // Reopen against the original one-indexer checkpoint after the two key rotations.
+    await open(State);
+    await assertWindow(t, network, null, originalTxv, null);
+    await append(admin, await buildSetGenesisEpochPayload(network, genesisOptions));
+    await confirm();
+    const genesis = await admin.state.getEpoch(0n);
+    await assertWindow(t, network, 0n, genesis, originalTxv);
+    await validate(held); // Check eligibility without publishing during maintenance.
+
+    await append(admin, await buildFirstEpoch(network));
+    await confirm();
+    const first = await admin.state.getEpoch(1n);
+    await assertWindow(t, network, 1n, first, genesis);
+    await expectSharedValidatorError(t, () => validate(held), NetworkResultCode.RESULT_CODE_TX_EXPIRED);
+    t.is(await admin.state.getSigned(held.hash), null, 'the held pre-maintenance transfer never settled');
+
+    const fresh = transferRequest(await signTransfer(applyStateMessageFactory, first), encodeApplyOperation);
+    const payload = await validate(fresh);
+    await append(validator, payload);
+    await confirm();
+    const hashes = await signedHashes(admin.base);
+    for (const { state, base } of network.peers) {
+        t.alike(await state.getSigned(fresh.hash), payload, 'fresh transfer confirmed after maintenance');
+        t.alike(await signedHashes(base), hashes, 'signed system and view agree after reopening');
+    }
+});
 
 test('HF001 | transfers signed before the upgrade survive genesis and expire at epoch 1', async t => {
     const legacy = await loadLegacyRelease(await t.tmp());
@@ -259,12 +368,7 @@ test('HF001 | transfers signed before the upgrade survive genesis and expire at 
     const control = transferRequest(await applyStateMessageFactory(sender, config).buildPartialTransferOperationMessage(
         sender.address, recipient.address, $TNK(1n), genesis, 'buffer'
     ), encodeApplyOperation);
-    const epochOne = await buildSetEpochPayload(network, {
-        epoch: 1n,
-        approverNodes: network.indexers.slice(1),
-        vdfDifficulty: genesisOptions.difficulty,
-        vdfDiscriminantSize: genesisOptions.discriminantBitSize
-    });
+    const epochOne = await buildFirstEpoch(network);
     const delayed = await validate(queued);
     const pending = commits.registerPendingCommit(queued.hash).catch(error => error);
     pool.addTransaction(queued.hash, delayed);
