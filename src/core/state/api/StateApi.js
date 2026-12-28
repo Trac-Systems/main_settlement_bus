@@ -19,6 +19,8 @@ import { NodeRole } from '../utils/roles.js';
 import { BALANCE_FEE, toBalance } from '../utils/balance.js';
 import lengthEntryUtils from '../utils/lengthEntry.js';
 import transactionUtils from '../utils/transaction.js';
+import { InvalidTxvStateError, matchesTxv } from '../utils/transactionValidity.js';
+import { operationToPayload } from '../../../utils/applyOperations.js';
 import { safeDecodeApplyOperation } from '../../../codecs/apply/applyOperationCodec.js';
 import remote from 'hypercore/lib/fully-remote-proof.js';
 import { decodeVersionedConsensusConfig } from '../../../utils/consensusConfig.js';
@@ -31,6 +33,7 @@ import _ from 'lodash';
 /**
  * @import { AdminEntry } from '../utils/adminEntry.js'
  * @import { NodeEntry } from '../utils/nodeEntry.js'
+ * @import { TxvSnapshot, TxvWindow } from '../utils/transactionValidity.js'
  * @import { ConsensusConfig } from '../../../utils/consensusConfig.js'
  * @import { EpochAppenderSelectionContext, EpochAppendPublication, EpochAppendOutcomeResult } from '../../consensus/epochAppenderSelection/epochAppenderSelectionState.js'
  */
@@ -636,12 +639,14 @@ export const stateApi = baseState => class extends baseState {
         }
 
         try {
+            const window = await this._readTxvWindow(snapshot);
+
             const adminEntry = await getEntry(EntryType.ADMIN);
             const admin = adminEntry && adminEntryUtils.decode(adminEntry, this._config.addressPrefix);
             if (!admin || !(await this._verifyWhitelistRequest(op, admin))) {
                 throw failure('Invalid admin request or signature.');
             }
-            if (!b4a.equals(op.aco.txv, await this.getIndexerSequenceState())) throw failure('Indexer sequence changed.');
+            if (!matchesTxv(window, op.aco.txv)) throw failure('Transaction has expired.');
 
             const readerAddress = addressUtils.bufferToAddress(op.aco.ia, this._config.addressPrefix);
             if (!readerAddress || b4a.equals(tracCryptoApi.address.decodeSafe(readerAddress), NULL_BUFFER)) {
@@ -749,26 +754,42 @@ export const stateApi = baseState => class extends baseState {
      *
      * @param {Buffer[]} batch Encoded transactions in append order.
      * @param {string[]} batchTxHashes One hex transaction hash per batch item, in the same order.
-     * @returns {Promise<PublicationReceipt[]>} Receipts in batch order.
+     * @param {{ checkTxv?: boolean }} [options] Revalidate pool entries inside the serialized write.
+     * @returns {Promise<Array<PublicationReceipt | {txHash: string, expired: true}>>} Results in input order.
      * @throws {Error} If the append fails or the snapshot cannot be opened, read or closed.
      */
-    async appendWithProofOfPublication(batch, batchTxHashes) {
+    async appendWithProofOfPublication(batch, batchTxHashes, { checkTxv = false } = {}) {
         return this._writeQueue.add(async () => {
+            const receipts = new Array(batch.length);
+            const indexes = [];
+            const accepted = [];
+            const window = checkTxv ? await this.getTxvWindow() : null;
+            for (let i = 0; i < batch.length; i++) {
+                if (window) {
+                    const op = safeDecodeApplyOperation(batch[i]);
+                    if (!op || !matchesTxv(window, op[operationToPayload(op.type)]?.txv)) {
+                        receipts[i] = { txHash: batchTxHashes[i], expired: true };
+                        continue;
+                    }
+                }
+                indexes.push(i);
+                accepted.push(batch[i]);
+            }
+            if (!accepted.length) return receipts;
 
             const core = this._base.local;
-            const end = await this._base.append(batch);
-            const start = end - batch.length;
+            const end = await this._base.append(accepted);
+            const start = end - accepted.length;
             const timestamp = new Date();
             const snapshot = core.snapshot(); // consistent view while generating proofs.
             await snapshot.ready();
             // TODO: check state if specific tx has been appened THEN generate a proof.
             try {
-                const receipts = [];
                 let failedProofs = 0;
-                for (let i = 0; i < batch.length; i++) {
+                for (let i = 0; i < accepted.length; i++) {
                     const blockNumber = start + i;
-                    const completeTx = batch[i];
-                    const txHash = batchTxHashes[i];
+                    const completeTx = accepted[i];
+                    const txHash = batchTxHashes[indexes[i]];
 
                     let proof = null;
                     let proofError = null;
@@ -786,17 +807,17 @@ export const stateApi = baseState => class extends baseState {
                             failedProofs++;
                         }
                     }
-                    receipts.push({
+                    receipts[indexes[i]] = {
                         txHash,
                         completeTx,
                         proof,
                         proofError,
                         timestamp,
                         blockNumber
-                    });
+                    };
                 }
                 if (failedProofs > 0) {
-                    console.error(`appendWithProof completed with ${failedProofs} proof failures (batch=${batch.length})`);
+                    console.error(`appendWithProof completed with ${failedProofs} proof failures (batch=${accepted.length})`);
                 }
                 return receipts;
             } finally {
@@ -844,11 +865,103 @@ export const stateApi = baseState => class extends baseState {
      * @returns {Promise<Buffer>} BLAKE3 digest of the current indexer sequence.
      */
     async getIndexerSequenceState() {
-        const buf = []
-        for (const indexer of Object.values(this._base.system.indexers)) {
-            buf.push(indexer.key);
+        const writingKeys = Object.values(this._base.system.indexers).map(indexer => indexer.key);
+        return tracCryptoApi.hash.blake3(b4a.concat(writingKeys));
+    }
+
+    /** Check pending operations against one live view, including an epoch already staged locally. */
+    async getTxvWindow() {
+        const snapshot = this._base.view.snapshot();
+        try {
+            return await this._readTxvWindow(snapshot);
+        } finally {
+            await snapshot.close();
         }
-        return await tracCryptoApi.hash.blake3(b4a.concat(buf));
+    }
+
+    /** Issue TXVs from the signed epoch. Autobase can still replace an unsigned proposal. */
+    async getCurrentTxv() {
+        const snapshot = this._base.view.checkout(this.getSignedLength());
+        try {
+            const txv = await this._readCurrentTxv(snapshot);
+            if (txv === null) throw new InvalidTxvStateError('Invalid current TXV.');
+            return txv.current;
+        } finally {
+            await snapshot.close();
+        }
+    }
+
+    /**
+     * Read the current TXV without requiring the previous epoch to be available.
+     * @param {TxvSnapshot} snapshot
+     * @returns {Promise<{epoch: bigint|null, current: Buffer}|null>}
+     */
+    async _readCurrentTxv(snapshot) {
+        const currentEpoch = await snapshot.get(EntryType.EPOCH_CURRENT);
+        if (!currentEpoch) {
+            const current = await this.getIndexerSequenceState();
+            if (!isBufferValid(current, HASH_BYTE_LENGTH)) return null;
+            return { epoch: null, current };
+        }
+
+        if (!isBufferValid(currentEpoch.value, EPOCH_BYTE_LENGTH)) return null;
+        const epoch = b4a.from(currentEpoch.value).readBigUInt64BE(0);
+        const current = await this._readEpochProofHash(snapshot, epoch);
+        if (current === null) return null;
+        return { epoch, current };
+    }
+
+    /**
+     * Reuse the caller's snapshot for both TXVs and any subsequent preflight checks.
+     * @param {TxvSnapshot} snapshot
+     * @returns {Promise<TxvWindow>}
+     */
+    async _readTxvWindow(snapshot) {
+        const txv = await this._readCurrentTxv(snapshot);
+        if (txv === null) throw new InvalidTxvStateError('Invalid TXV window.');
+
+        const { epoch, current } = txv;
+        if (epoch === null) return { current, previous: null };
+
+        const previous = epoch === 0n
+            ? await this._readPreGenesisTxv(snapshot)
+            : await this._readEpochProofHash(snapshot, epoch - 1n);
+        if (previous === null) throw new InvalidTxvStateError('Invalid TXV window.');
+        return { current, previous };
+    }
+
+    /**
+     * @param {TxvSnapshot} snapshot
+     * @param {bigint} epoch
+     */
+    async _readEpochProofHash(snapshot, epoch) {
+        const entry = await snapshot.get(EntryType.EPOCH + epoch.toString());
+        if (!entry || !isBufferValid(entry.value, HASH_BYTE_LENGTH)) return null;
+        return entry.value;
+    }
+
+    /**
+     * The receipt immediately after config 0 contains the TXV used to initialize genesis.
+     * @param {TxvSnapshot} snapshot
+     */
+    async _readPreGenesisTxv(snapshot) {
+        const genesisConfig = await snapshot.get(EntryType.CONSENSUS_CONFIG_RECORD + '0');
+        if (!genesisConfig || !Number.isSafeInteger(genesisConfig.seq) || genesisConfig.seq + 1 >= snapshot.version) {
+            return null;
+        }
+
+        const receipt = await snapshot.getBySeq(genesisConfig.seq + 1);
+        if (!receipt) return null;
+        const operation = safeDecodeApplyOperation(receipt.value);
+        if (
+            operation?.type !== OperationType.SET_GENESIS_EPOCH ||
+            !isBufferValid(operation.cco?.txv, HASH_BYTE_LENGTH) ||
+            !isBufferValid(operation.cco.tx, HASH_BYTE_LENGTH) ||
+            receipt.key !== operation.cco.tx.toString('hex')
+        ) {
+            return null;
+        }
+        return operation.cco.txv;
     }
 
     /**
