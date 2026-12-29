@@ -203,6 +203,13 @@ test('RPC health and scalar endpoints return their MSB values', async t => {
     t.is(offline.responses[0].status, 503);
 });
 
+test('RPC propagates unexpected TXV read errors to the server error handler', async t => {
+    const msb = { getTxv: sinon.stub().rejects(new Error('TXV read failed')) };
+    const ctx = context(msb, '/v1/txv');
+    await t.exception(() => handleTxv(ctx), /TXV read failed/);
+    t.is(ctx.responses.length, 0);
+});
+
 test('RPC replication route returns the live replication status', async t => {
     const status = { hypercoreStallfix: { patched: true }, stall: { state: 'behind' }, connections: 2 };
     const msb = { opened: true, replicationStatus: sinon.stub().returns(status) };

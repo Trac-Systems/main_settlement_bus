@@ -504,13 +504,18 @@ values unchanged. The window advances only when MSB accepts the next
 epoch. A delayed epoch extends transaction validity.
 
 In epoch 0, the previous TXV comes from the `cco.txv` field of the
-confirmed `SET_GENESIS_EPOCH` operation. Hyperbee stores its receipt
+`SET_GENESIS_EPOCH` operation. Hyperbee stores its receipt
 immediately after `/consensus/config/record/0`. Preserve this write order
 when changing the contract. It lets a node recover the exact TXV used at
 genesis after a restart, even if the indexer set changed between the
 checkpoint and genesis. MSB stores no separate TXV entry.
 
-After genesis, `GET /v1/txv` returns the latest signed epoch proof hash
+While genesis is pending, `GET /v1/txv` returns the indexer hash only if
+the local TXV window still accepts it. If an indexer change puts that
+hash outside the window, the endpoint returns HTTP 503. Wait for the
+node to sync and retry the request before signing a transaction.
+
+Once genesis is signed, `GET /v1/txv` returns the latest signed epoch proof hash
 as a hex string. Autobase can still replace an unsigned local proposal.
 The broadcast handler and transaction pool check both valid TXVs against
 the current local view. A TXV outside the window yields `TX_EXPIRED`.

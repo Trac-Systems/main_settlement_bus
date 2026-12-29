@@ -204,7 +204,9 @@ paths:
       description: |
         Returns the current 32-byte transaction validity hash (`txv`) as hex.
         Before genesis only the current indexer sequence hash is valid.
-        From genesis onward the current TXV is the latest signed epoch proof hash.
+        While genesis is pending, the node returns the indexer hash only if
+        the local TXV window still accepts it. Once genesis is signed, the
+        current TXV is the latest signed epoch proof hash.
         Epoch zero also accepts the legacy TXV used by SET_GENESIS_EPOCH.
         Later epochs also accept the preceding epoch proof hash.
         Indexer changes after genesis leave both values unchanged.
@@ -220,6 +222,17 @@ paths:
                 txv: 54f57c8d3c4fb3e653201aa9a040e3f673e80c939a95f0a477b18fe51dbfd186
         "500":
           $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: |
+            The indexer set changed while genesis was pending and the new hash
+            is outside the local TXV window. Retry this request after synchronization
+            before signing a transaction.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: TXV is temporarily unavailable. Retry after synchronization.
 
   /v1/fee:
     get:

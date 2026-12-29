@@ -9,7 +9,7 @@ import {
     LICENSE_BYTE_LENGTH, OperationType, UINT32_MAX
 } from '../../../utils/constants.js';
 import { isHexString, isTransactionRecordPut, sleep } from '../../../utils/helpers.js';
-import { ValidationError } from '../../../utils/errors.js';
+import { TxvUnavailableError, ValidationError } from '../../../utils/errors.js';
 import tracCryptoApi from 'trac-crypto-api';
 import { createMessage, isBufferValid, NULL_BUFFER, safeWriteUInt32BE, ZERO_WK } from '../../../utils/buffer.js';
 import addressUtils from '../utils/address.js';
@@ -879,12 +879,22 @@ export const stateApi = baseState => class extends baseState {
         }
     }
 
-    /** Issue TXVs from the signed epoch. Autobase can still replace an unsigned proposal. */
+    /**
+     * Issue the signed epoch proof hash or the pre-genesis indexer hash.
+     * @throws {TxvUnavailableError} When the live window rejects the pre-genesis hash.
+     */
     async getCurrentTxv() {
-        const snapshot = this._base.view.checkout(this.getSignedLength());
+        const signedLength = this.getSignedLength();
+        const snapshot = this._base.view.checkout(signedLength);
         try {
             const txv = await this._readCurrentTxv(snapshot);
             if (txv === null) throw new InvalidTxvStateError('Invalid current TXV.');
+
+            // Pending genesis keeps the original TXV even if the live indexer set changes.
+            if (txv.epoch === null && this.getUnsignedLength() > signedLength) {
+                const window = await this.getTxvWindow();
+                if (!matchesTxv(window, txv.current)) throw new TxvUnavailableError();
+            }
             return txv.current;
         } finally {
             await snapshot.close();

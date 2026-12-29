@@ -224,6 +224,7 @@ test('State.apply charges a regular writer for a legacy transfer outside both ac
 test('Before genesis StateApi uses blake3 and apply uses blake3Safe on the same ordered keys', async t => {
     const contract = new SharedApply();
     const { state, base } = createStateApi();
+    base.view.core.signedLength = base.view.core.length;
     const keys = [b4a.alloc(32, 2), b4a.alloc(32, 1)];
     base.system.indexers = keys.map(key => ({ key }));
     const hash = sinon.stub(tracCryptoApi.hash, 'blake3').callThrough();
@@ -231,6 +232,7 @@ test('Before genesis StateApi uses blake3 and apply uses blake3Safe on the same 
     try {
         const current = await state.getIndexerSequenceState();
         t.alike(await state.getCurrentTxv(), current);
+        t.absent(base.view.snapshot.called, 'a fully signed view needs no second read');
         t.alike(await state.getTxvWindow(), { current, previous: null });
         t.ok(hash.calledThrice && hash.alwaysCalledWithExactly(b4a.concat(keys)));
         t.absent(safeHash.called);

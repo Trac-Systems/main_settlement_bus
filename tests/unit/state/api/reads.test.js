@@ -54,6 +54,7 @@ test('StateApi issues signed epoch hashes and checks the live TXV window in a si
     Object.defineProperty(base.system, 'indexers', { get() { throw new Error('Unexpected indexer read'); } });
 
     t.alike(await state.getCurrentTxv(), confirmed);
+    t.absent(view.snapshot.called, 'signed epoch issuance is independent of pending state');
     t.ok(view.checkout.calledOnceWithExactly(7));
     t.ok(view.checkout.firstCall.returnValue.close.calledOnce);
     t.alike(await state.getTxvWindow(), { current: pending, previous: confirmed });
@@ -65,6 +66,15 @@ test('StateApi issues signed epoch hashes and checks the live TXV window in a si
     signed.delete(EntryType.EPOCH + '1');
     await t.exception(() => state.getCurrentTxv(), /Invalid current TXV/);
     t.ok(view.checkout.lastCall.returnValue.close.calledOnce);
+});
+
+test('StateApi propagates a malformed pending genesis and closes both TXV snapshots', async t => {
+    const { state, view, unsigned } = createStateApi();
+    unsigned.set(EntryType.EPOCH_CURRENT, uint64ToBuffer(0n));
+
+    await t.exception(() => state.getCurrentTxv(), /Invalid TXV window/);
+    t.ok(view.checkout.firstCall.returnValue.close.calledOnce);
+    t.ok(view.snapshot.firstCall.returnValue.close.calledOnce);
 });
 
 test('StateApi blocks checked publication if the TXV window is unavailable', async t => {

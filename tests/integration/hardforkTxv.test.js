@@ -24,6 +24,7 @@ import { $TNK } from '../../src/core/state/utils/balance.js';
 import { FEE } from '../../src/core/state/utils/transaction.js';
 import { createWallet, replicate, sync } from '../helpers/autobaseTestHelpers.js';
 import { overrideConfig } from '../helpers/config.js';
+import { callEpochRpc, createEpochReadApi } from '../helpers/epochRpc.js';
 import { loadLegacyRelease, loadRelease } from '../helpers/hardfork.js';
 import { expectSharedValidatorError } from '../unit/network/utils/sharedValidatorTestUtils.js';
 import { buildSetGenesisEpochPayload } from '../unit/state/apply/setGenesisEpoch/setGenesisEpochScenarioHelpers.js';
@@ -306,6 +307,45 @@ async function prepareOfflineReader(t, network, State) {
         t.alike(await signedHashes(offline), await signedHashes(admin), 'offline restart preserves signed state');
     };
 }
+
+test('HF001 | RPC withholds an invalid indexer TXV until genesis is signed', async t => {
+    const legacy = await loadLegacyRelease(await t.tmp());
+    const network = await setupNetwork(t);
+    const { adminBootstrap: admin, indexers, config, append, confirm } = network;
+    await network.open(legacy.LegacyState);
+    await initializeLegacyNetwork(network, legacy, await createWallet(), await createWallet());
+    await upgrade(t, legacy, network);
+
+    const { state } = admin;
+    const msb = await createEpochReadApi(t, state, config);
+    const getTxv = () => callEpochRpc(msb, '/v1/txv');
+    const original = await state.getIndexerSequenceState();
+    const beforeGenesis = { status: 200, body: { txv: original.toString('hex') } };
+    t.alike(await getTxv(), beforeGenesis);
+
+    // The fixture only sends indexer ACKs on confirm(). Keep both writes unsigned.
+    await append(admin, await buildSetGenesisEpochPayload(network, genesisOptions));
+    t.is(await state.getCurrentEpochUnsigned(), 0n);
+    t.is(await state.getCurrentEpoch(), null);
+    t.alike(await getTxv(), beforeGenesis, 'the original TXV is still valid during pending genesis');
+
+    const remove = await applyStateMessageFactory(admin.wallet, config).buildCompleteRemoveIndexerMessage(
+        admin.wallet.address, indexers[2].wallet.address, original
+    );
+    await append(admin, encodeApplyOperation(remove));
+    t.is(await state.getCurrentEpoch(), null);
+    t.absent((await state.getIndexerSequenceState()).equals(original), 'the indexer set changed');
+    t.alike((await state.getTxvWindow()).previous, original, 'genesis retained the original TXV');
+    await t.exception(() => state.getCurrentTxv(), /TXV is temporarily unavailable/);
+    t.alike(await getTxv(), {
+        status: 503, body: { error: 'TXV is temporarily unavailable. Retry after synchronization.' }
+    });
+
+    await confirm();
+    const genesis = await state.getEpoch(0n);
+    await assertWindow(t, network, 0n, genesis, original);
+    t.alike(await getTxv(), { status: 200, body: { txv: genesis.toString('hex') } });
+});
 
 test('HF001 | 3 → 1 → 3 indexers restore the original TXV after an isolated admin fork', async t => {
     const legacy = await loadLegacyRelease(await t.tmp());

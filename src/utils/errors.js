@@ -19,6 +19,13 @@ export class TransactionExpiryMismatchError extends BroadcastError {
     }
 }
 
+export class TxvUnavailableError extends Error {
+    constructor() {
+        super('TXV is temporarily unavailable. Retry after synchronization.');
+        this.name = 'TxvUnavailableError';
+    }
+}
+
 export class NotFoundError extends Error {
     constructor(message) {
         super(message);

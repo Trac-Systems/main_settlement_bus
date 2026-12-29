@@ -12,7 +12,9 @@ import { buildRequestUrl } from "./utils/url.js";
 import { bufferToBigInt, licenseBufferToBigInt } from "../src/utils/amountSerialization.js";
 import { isAddressValid } from "../src/core/state/utils/address.js";
 import { getConfirmedParameter } from "./utils/confirmedParameter.js";
-import { BroadcastError, TransactionExpiryMismatchError, ValidationError } from "../src/utils/errors.js";
+import {
+    BroadcastError, TransactionExpiryMismatchError, TxvUnavailableError, ValidationError
+} from "../src/utils/errors.js";
 import { NetworkResultCode, OperationType } from "../src/utils/constants.js";
 import { getResultCode } from "../src/core/network/protocols/validators/v1/V1ProtocolError.js";
 
@@ -163,9 +165,15 @@ export async function handleHtlc({ req, msbInstance, respond }) {
         respond(500, { error: 'An error occurred processing the request.' });
     }
 }
+
 export async function handleTxv({ msbInstance, respond }) {
-    const txv = await msbInstance.getTxv();
-    respond(200, { txv });
+    try {
+        const txv = await msbInstance.getTxv();
+        respond(200, { txv });
+    } catch (error) {
+        if (error instanceof TxvUnavailableError) return respond(503, { error: error.message });
+        throw error;
+    }
 }
 
 export async function handleFee({ msbInstance, respond }) {
