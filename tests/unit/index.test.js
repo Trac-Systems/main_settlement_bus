@@ -887,7 +887,7 @@ if (isBareRuntime) {
         });
     }
 
-    test('RPC | TXV expiry survives a remote V1 response', async t => {
+    test('RPC | TXV expiry survives TX validation and a remote V1 response', async t => {
         const config = overrideConfig({ enableRoleRequester: false, enableWallet: false, replicationStallTimeout: 0 });
         const sender = await createWallet(config);
         const validator = await new WalletProvider(config).generate({ derivationPath: config.derivationPath });
@@ -898,6 +898,9 @@ if (isBareRuntime) {
 
         const old = b4a.alloc(32, 22);
         const current = b4a.alloc(32, 33);
+        const tx = await applyStateMessageFactory(sender, config).buildPartialTransactionOperationMessage(
+            sender.address, b4a.alloc(32, 77), old, b4a.alloc(32, 44), b4a.alloc(32, 55), config.bootstrap, 'json'
+        );
         const transfer = await applyStateMessageFactory(sender, config).buildPartialTransferOperationMessage(
             sender.address, validator.address, $TNK(1n), old, 'json'
         );
@@ -920,6 +923,11 @@ if (isBareRuntime) {
 
         const expired = { status: 400, body: { error: 'Transaction has expired.' } };
         t.alike(await postBroadcast(bus, transfer), expired, 'local TRANSFER as control');
+        t.alike(await postBroadcast(bus, tx), expired, 'local TX');
+        const invalid = { ...tx, txo: { ...tx.txo, is: '00'.repeat(64) } };
+        t.alike(await postBroadcast(bus, invalid), {
+            status: 400, body: { error: 'Invalid transaction payload.' }
+        }, 'other TX validation failures retain the previous response');
         t.ok(manager.sendSingleMessage.notCalled);
 
         // Still valid locally, but the validator has advanced one epoch before publication.

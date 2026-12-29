@@ -14,6 +14,7 @@ import {
     BALANCE_MIGRATION_SLEEP_INTERVAL,
     WHITELIST_FILEPATH,
     WHITELIST_MIGRATION_DIR,
+    NetworkResultCode,
     OperationType,
     EntryType,
     HTLC_LOCK_ID_BYTE_LENGTH,
@@ -30,7 +31,7 @@ import {
 } from "./utils/normalizers.js";
 import { operationToPayload } from "./utils/applyOperations.js";
 import PartialHtlcValidator from "./core/network/protocols/validators/shared/validators/PartialHtlcValidator.js";
-import { V1ProtocolError } from "./core/network/protocols/validators/v1/V1ProtocolError.js";
+import { getResultCode, V1ProtocolError } from "./core/network/protocols/validators/v1/V1ProtocolError.js";
 import * as escrowEntryUtils from "./core/state/utils/escrowEntry.js";
 import fileUtils from './utils/fileUtils.js';
 import migrationUtils from './utils/migrationUtils.js';
@@ -244,8 +245,9 @@ export class MainSettlementBus extends ReadyResource {
             normalizedPayload = normalizeTransactionOperation(payload, this.#config);
             try {
                 await this.validateTransaction(normalizedPayload);
-            } catch {
-                // We swap exceptions to keep compatibility
+            } catch (error) {
+                if (getResultCode(error) === NetworkResultCode.RESULT_CODE_TX_EXPIRED) throw error;
+                // Preserve the existing RPC response for other TX validation errors.
                 throw new ValidationError("Invalid transaction payload.");
             }
             hash = b4a.toString(normalizedPayload.txo.tx, "hex");
