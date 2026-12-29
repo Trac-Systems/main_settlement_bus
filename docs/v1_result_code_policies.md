@@ -6,6 +6,8 @@ Network and consensus result codes are registered in the shared protobuf enum `c
 
 `true` in `Sender` means the sender rotates the validator for that result code. `true` in `Validator` means the validator closes the connection after sending the response. `false` means the corresponding action is not executed for that result code. These columns should be interpreted as boolean flags that control execution for each code, not as descriptive status fields.
 
+For `RESULT_CODE_TX_EXPIRED`, both peers keep the connection open. If the transaction is still valid locally, the sender can retry it with another eligible validator. The first validator stays in the pool for future submissions.
+
 | Sender | Validator | ResultCode | Value |
 | --- | --- | --- | --- |
 | true | true | RESULT_CODE_UNSPECIFIED | 0 |
@@ -25,7 +27,7 @@ Network and consensus result codes are registered in the shared protobuf enum `c
 | true | true | RESULT_CODE_REQUESTER_PUBLIC_KEY_INVALID | 14 |
 | true | true | RESULT_CODE_TX_HASH_MISMATCH | 15 |
 | true | true | RESULT_CODE_TX_SIGNATURE_INVALID | 16 |
-| true | true | RESULT_CODE_TX_EXPIRED | 17 |
+| false | false | RESULT_CODE_TX_EXPIRED | 17 |
 | true | true | RESULT_CODE_TX_ALREADY_EXISTS | 18 |
 | true | true | RESULT_CODE_OPERATION_ALREADY_COMPLETED | 19 |
 | true | true | RESULT_CODE_REQUESTER_NOT_FOUND | 20 |
