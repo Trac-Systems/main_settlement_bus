@@ -1,5 +1,6 @@
 import ReadyResource from 'ready-resource';
 import Hyperswarm from 'hyperswarm';
+import { swarmOptions } from './shared/swarmOptions.js';
 import w from 'protomux-wakeup';
 import b4a from 'b4a';
 import TransactionPoolService from './services/TransactionPoolService.js';
@@ -139,16 +140,7 @@ class Network extends ReadyResource {
         this.#assertCanReplicate();
         this.transactionPoolService.start();
 
-        this.#swarm = new Hyperswarm({
-            keyPair,
-            bootstrap: this.#config.dhtBootstrap,
-            maxPeers: this.#config.maxPeers,
-            maxParallel: this.#config.maxParallel,
-            maxServerConnections: this.#config.maxServerConnections,
-            maxClientConnections: this.#config.maxClientConnections,
-            randomPunchInterval: this.#config.randomPunchInterval,
-            deferRandomPunch: this.#config.deferRandomPunch
-        });
+        this.#swarm = new Hyperswarm({ keyPair, ...swarmOptions(this.#config) });
 
         this.#rateLimiter = new TransactionRateLimiterService(this.#swarm, this.#config);
         this.#validatorMessages = new ValidatorMessages(

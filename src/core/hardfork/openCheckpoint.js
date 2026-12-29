@@ -1,6 +1,7 @@
 import b4a from 'b4a';
 import FastForward from 'autobase/lib/fast-forward.js';
 import Hyperswarm from 'hyperswarm';
+import { swarmOptions } from '../network/shared/swarmOptions.js';
 import { verifyForkCheckpoint, verifyViewContinuity } from './CheckpointVerifier.js';
 
 /**
@@ -10,7 +11,7 @@ import { verifyForkCheckpoint, verifyViewContinuity } from './CheckpointVerifier
  * @returns {() => Promise<void>} Stops the temporary replication swarm.
  */
 export function replicateCheckpoint(store, config) {
-    const swarm = new Hyperswarm({ bootstrap: config.dhtBootstrap });
+    const swarm = new Hyperswarm(swarmOptions(config));
     swarm.on('connection', socket => store.replicate(socket));
     swarm.join(config.channel, { client: true, server: false });
 

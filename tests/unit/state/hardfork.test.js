@@ -1,5 +1,6 @@
 import test from 'brittle';
 import b4a from 'b4a';
+import sinon from 'sinon';
 import { createConfig, ENV } from '../../../src/config/env.js';
 import { releases } from '../../../src/core/hardfork/forks/index.js';
 import { HardforkManager } from '../../../src/core/hardfork/HardforkManager.js';
@@ -10,6 +11,36 @@ import { verifyViewContinuity } from '../../../src/core/hardfork/CheckpointVerif
 const key = n => b4a.toString(b4a.alloc(32, n), 'hex');
 const network = { bootstrap: key(10), networkId: 1 };
 const config = { bootstrap: b4a.from(network.bootstrap, 'hex'), networkId: network.networkId };
+
+if (typeof globalThis.Bare === 'undefined') {
+    test('Checkpoint replication uses the configured transport limits and stays client-only', async t => {
+        const { default: esmock } = await import('esmock');
+        const swarm = { on: sinon.spy(), join: sinon.spy(), destroy: sinon.stub().resolves() };
+        const Hyperswarm = sinon.stub().returns(swarm);
+        const { replicateCheckpoint } = await esmock('../../../src/core/hardfork/openCheckpoint.js', {
+            hyperswarm: Hyperswarm
+        });
+
+        for (const homeRouter of [true, false]) {
+            const config = createConfig(ENV.DEVELOPMENT, {
+                homeRouter, maxPeers: 64, maxParallel: 2, maxClientConnections: 8, maxServerConnections: 6
+            });
+            const disconnect = replicateCheckpoint({}, config);
+            t.alike(Hyperswarm.lastCall.args[0], {
+                bootstrap: config.dhtBootstrap,
+                maxPeers: homeRouter ? 32 : 64,
+                maxParallel: 2,
+                maxClientConnections: 8,
+                maxServerConnections: 6,
+                randomPunchInterval: homeRouter ? Infinity : undefined,
+                deferRandomPunch: homeRouter ? true : undefined
+            });
+            t.alike(swarm.join.lastCall.args, [config.channel, { client: true, server: false }]);
+            await disconnect();
+        }
+        t.is(swarm.destroy.callCount, 2);
+    });
+}
 
 function fork(id) {
     const previousFork = id === 1 ? null : id - 1;
