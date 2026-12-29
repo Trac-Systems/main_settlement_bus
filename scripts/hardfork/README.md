@@ -44,7 +44,9 @@ and one validator. It closes the other nodes, runs the actual bridge on A
 without replication, then reconnects the original stores on that bridge.
 It checks the common checkpoint, restores B and C on 0.3.x and restarts.
 At epoch 1 the validator rejects a held transfer signed before maintenance
-and all four nodes confirm a fresh transfer. A separate test keeps all three
+and all four nodes confirm a fresh transfer. A reader that missed both
+rotations catches up by fast-forward, retrieves missing HF001 blocks on
+restart and then restarts offline. A separate test keeps all three
 indexers active across HF001 and exercises transfers in the genesis batch
 and the validator queue. Both run under `npm run test:integration`.
 
@@ -223,11 +225,18 @@ in [HF001.js](../../src/core/hardfork/forks/HF001.js) to the verified
 single-indexer checkpoint and distribute the authenticated 0.3.x release.
 Keep that checkpoint unchanged after restoring B and C.
 
-A nonempty pre-HF001 store must pass through the bridge before starting
-0.3.x. A fresh node downloads the pinned signed data and verifies both
-tree prefixes and membership before running the contracts. Keep that
-data available. A missing checkpoint blocks startup on the canonical
-mainnet bootstrap. Never accept a checkpoint supplied by an arbitrary peer.
+Keep a peer with the signed HF001 data available for returning nodes.
+Use the keys in the authenticated release to determine how to recover a
+store that has fewer than S signed system entries.
+
+- If the store still uses the pre-HF001 keys, finish the bridge procedure.
+- If both the system and MSB view keys already match HF001, start 0.3.x
+  with access to that peer. The node can fetch the remaining ACKs and
+  verify the checkpoint and the existing signed view before resuming.
+- A fresh store can download and verify the checkpoint directly.
+
+A missing checkpoint blocks startup on the canonical mainnet bootstrap.
+Never accept a checkpoint supplied by an arbitrary peer.
 
 ## 6. Restore B and C on 0.3.x before genesis
 
@@ -348,14 +357,19 @@ transitional release can execute its bundled plan.
 
 ### Startup and local migrations
 
-At startup, `HardforkManager` selects a checkpoint based on the signed
-system length and verifies its history. If verification fails, startup
-stops. A node at a recognized older checkpoint can advance directly to
-the latest checkpoint without replaying intermediate contract versions.
+At startup, `HardforkManager` checks the latest checkpoint covered by the
+signed system length. A complete, current store can start offline. After
+a fast-forward, some historical blocks may be missing even when the
+signed length is sufficient. Autobase stays paused while the node starts
+temporary replication and repeats verification. If the download times
+out, restore access to a peer with the required data and restart the same
+store. A checkpoint mismatch stops startup.
+
+A node at a recognized older checkpoint can advance directly to the
+latest checkpoint without replaying intermediate contract versions.
 Its entire local MSB view must be signed and match the corresponding
-prefix of the downloaded view. A node with an up-to-date store can start
-locally. The boundary check during `apply` takes constant time regardless
-of the number of forks.
+prefix of the downloaded view. The boundary check during `apply` takes
+constant time regardless of the number of forks.
 
 A fork can define two optional hooks.
 

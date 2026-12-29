@@ -23,27 +23,38 @@ export function replicateCheckpoint(store, config) {
  *
  * @param {import('autobase')} base
  * @param {import('./CheckpointVerifier.js').ForkCheckpoint} checkpoint
- * @param {Function} connect Starts replication and returns a disconnect function.
  * @param {number} timeout Bootstrap timeout in milliseconds.
  * @param {() => Promise<void>} onVerified Runs local migrations before resuming.
+ * @param {import('./CheckpointVerifier.js').ForkCheckpoint|null} pending Earlier checkpoint awaiting ACKs.
  */
-export async function advanceToCheckpoint(base, checkpoint, connect, timeout, onVerified) {
-    const disconnect = await connect();
+export async function advanceToCheckpoint(base, checkpoint, timeout, onVerified, pending) {
+    const systemKey = b4a.from(checkpoint.system.key, 'hex');
+    const system = base.store.get({ key: systemKey, active: true });
+    const view = base.store.get({ key: b4a.from(checkpoint.view.key, 'hex') });
     try {
-        const systemKey = b4a.from(checkpoint.system.key, 'hex');
+        await Promise.all([system.ready(), view.ready()]);
+        // FastForward takes the current length immediately for a nonempty core.
+        // Wait for the pinned block on the replicated core, outside the paused batch.
+        if (system.signedLength < checkpoint.system.length) {
+            await system.get(checkpoint.system.length - 1, { timeout });
+        }
+
         const fastForward = new FastForward(base, systemKey, { verified: false, force: true, timeout });
         await base._runFastForward(fastForward);
 
         validateFastForwardTarget(base, checkpoint, systemKey);
-        await verifyTargetCores(base, checkpoint, systemKey);
-        await onVerified();
-
-        base.resume();
-        await base.update();
-        await verifyForkCheckpoint(base.core, base.view.core, checkpoint);
+        // A reader can miss the final ACKs of HF001 and return after a later fork.
+        if (pending && pending !== checkpoint) await verifyForkCheckpoint(system, view, pending);
+        await verifyForkCheckpoint(system, view, checkpoint);
+        if (base.core.length) await verifyViewContinuity(base.view.core, view);
     } finally {
-        await disconnect();
+        await Promise.all([view.close(), system.close()]);
     }
+
+    await onVerified();
+    base.resume();
+    await base.update();
+    await verifyForkCheckpoint(base.core, base.view.core, checkpoint);
 }
 
 function validateFastForwardTarget(base, checkpoint, systemKey) {
@@ -59,20 +70,5 @@ function validateFastForwardTarget(base, checkpoint, systemKey) {
         target.length < base.core.length
     ) {
         throw new Error('Unable to fetch hardfork checkpoint.');
-    }
-}
-
-async function verifyTargetCores(base, checkpoint, systemKey) {
-    const system = base.store.get({ key: systemKey });
-    const view = base.store.get({ key: b4a.from(checkpoint.view.key, 'hex') });
-
-    try {
-        await Promise.all([system.ready(), view.ready()]);
-        await verifyForkCheckpoint(system, view, checkpoint);
-        if (base.core.length) {
-            await verifyViewContinuity(base.view.core, view);
-        }
-    } finally {
-        await Promise.all([view.close(), system.close()]);
     }
 }

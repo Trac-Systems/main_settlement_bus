@@ -4,6 +4,8 @@ import SystemView from 'autobase/lib/system.js';
 const READ_TIMEOUT_MS = 10_000;
 const toHex = key => b4a.toString(key, 'hex');
 
+class MissingCheckpointBlock extends Error {}
+
 /**
  * @typedef {object} ForkCheckpoint
  * @property {number} forkId
@@ -93,21 +95,36 @@ export async function verifyViewContinuity(local, target) {
 }
 
 /**
+ * Probe the complete checkpoint, including the Hyperbee path to the admin.
+ * Only unavailable blocks can be recovered by connecting to peers.
+ */
+export async function verifyLocalCheckpoint(system, view, checkpoint) {
+    try {
+        await verifyForkCheckpoint(system, view, checkpoint, { wait: false });
+        return true;
+    } catch (error) {
+        if (error instanceof MissingCheckpointBlock || error.code === 'BLOCK_NOT_AVAILABLE') return false;
+        throw error;
+    }
+}
+
+/**
  * A later indexer change can rotate both live keys. Verify the signed system
  * prefix and the historical view key at the agreed checkpoint length.
  *
  * @param {import('hypercore')} system
  * @param {import('hypercore')} view
  * @param {ForkCheckpoint} checkpoint
+ * @param {{wait?: boolean, timeout?: number}} [options] Controls reads of missing blocks.
  */
-export async function verifyForkCheckpoint(system, view, checkpoint) {
+export async function verifyForkCheckpoint(system, view, checkpoint, options) {
     const { length, key, hash } = checkpoint.system;
     if (toHex(system.key) !== key) {
         const coversCheckpoint = system.manifest.prologue?.length >= length;
         if (!coversCheckpoint) throw new Error('Wrong hardfork system key.');
     }
 
-    const snapshot = await readSignedCheckpoint(system, view, length, checkpoint.admin);
+    const snapshot = await readSignedCheckpoint(system, view, length, checkpoint.admin, options);
     if (
         snapshot.systemHash !== hash ||
         !sameIndexers(snapshot.indexers, checkpoint.indexers) ||
@@ -119,9 +136,10 @@ export async function verifyForkCheckpoint(system, view, checkpoint) {
     }
 }
 
-async function readSignedCheckpoint(system, view, length, admin) {
-    const systemHash = await readSignedPrefixHash(system, length);
-    const snapshot = new SystemView(system.session(), { checkout: length });
+async function readSignedCheckpoint(system, view, length, admin, { wait, timeout = READ_TIMEOUT_MS } = {}) {
+    const options = { wait, timeout };
+    const systemHash = await readSignedPrefixHash(system, length, options);
+    const snapshot = new SystemView(system.session(options), { checkout: length });
 
     try {
         await snapshot.ready();
@@ -130,7 +148,7 @@ async function readSignedCheckpoint(system, view, length, admin) {
         }
 
         const adminKey = b4a.from(admin.key, 'hex');
-        const member = await snapshot.get(adminKey, { timeout: READ_TIMEOUT_MS });
+        const member = await snapshot.get(adminKey, { timeout });
         if (!member || member.length < admin.length) {
             throw new Error('Fork operation has not been confirmed.');
         }
@@ -142,7 +160,7 @@ async function readSignedCheckpoint(system, view, length, admin) {
             view: {
                 key: toHex(viewEntry.key),
                 length: viewEntry.length,
-                hash: await readSignedPrefixHash(view, viewEntry.length)
+                hash: await readSignedPrefixHash(view, viewEntry.length, options)
             }
         };
     } finally {
@@ -150,12 +168,13 @@ async function readSignedCheckpoint(system, view, length, admin) {
     }
 }
 
-async function readSignedPrefixHash(core, length) {
+async function readSignedPrefixHash(core, length, options = { timeout: READ_TIMEOUT_MS }) {
     if (!Number.isSafeInteger(length) || length < 1 || core.signedLength < length) {
         throw new Error('Missing signed hardfork prefix.');
     }
 
-    await core.get(length - 1, { timeout: READ_TIMEOUT_MS });
+    const block = await core.get(length - 1, options);
+    if (block === null) throw new MissingCheckpointBlock('Missing hardfork checkpoint block.');
     return toHex(await core.treeHash(length));
 }
 

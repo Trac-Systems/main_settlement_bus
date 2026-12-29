@@ -228,6 +228,76 @@ async function assertMembership(t, network, keys) {
     }
 }
 
+async function prepareOfflineReader(t, network, State) {
+    const store = new Corestore(await t.tmp());
+    const wallet = await createWallet();
+    const attach = () => replicate([network.adminBootstrap.store, store]);
+    let state;
+
+    t.teardown(async () => {
+        await state?.close();
+        await store.close();
+    }, { force: true });
+
+    async function open(connect, config = network.config) {
+        state = new State(store.session(), wallet, config);
+        // Keep the actual startup sequence and replace only peer discovery.
+        const manager = state._hardforkManager;
+        const initialize = manager.initialize.bind(manager);
+        manager.initialize = base => initialize(base, connect);
+        await state.ready();
+        return state.base;
+    }
+
+    const base = await open(attach);
+    const systemBlock = base.core.signedLength - 1;
+    const viewBlock = base.view.core.signedLength - 1;
+    base.pause();
+
+    return async function checkRestart() {
+        const { base: admin } = network.adminBootstrap;
+        const disconnect = attach();
+        try {
+            // Let ordinary Autobase fast-forward across both indexer rotations.
+            const deadline = Date.now() + 10_000;
+            while (!base.fastForwardTo?.key.equals(admin.core.key)) {
+                if (Date.now() > deadline) throw new Error('Reader did not get a fast-forward target');
+                await new Promise(resolve => setTimeout(resolve, 20));
+            }
+            base.resume();
+            await base.update();
+            t.alike(await signedHashes(base), await signedHashes(admin), 'reader caught up across rotations');
+            t.absent(await base.core.has(systemBlock), 'fast-forward left the historical system block sparse');
+        } finally {
+            await disconnect();
+            await state.close();
+        }
+
+        const isolated = overrideConfig({ bootstrap: network.config.bootstrap, bootstrapTimeout: 100 });
+        let timedOut = false;
+        const noPeers = () => () => { timedOut = true; };
+        await t.exception(() => open(noPeers, isolated), /REQUEST_TIMEOUT/);
+        t.ok(timedOut, 'a failed download closes temporary replication');
+
+        let disconnected = false;
+        const restarted = await open(() => {
+            t.ok(state.base.paused, 'replication starts with apply paused');
+            const stop = attach();
+            return async () => {
+                await stop();
+                disconnected = true;
+            };
+        });
+        t.ok(disconnected, 'temporary replication closed before startup completed');
+        t.ok(await restarted.core.has(systemBlock), 'restored the signed system block');
+        t.ok(await restarted.view.core.has(viewBlock), 'the historical MSB view is available');
+        await state.close();
+
+        const offline = await open(() => t.fail('a complete checkpoint should start offline'));
+        t.alike(await signedHashes(offline), await signedHashes(admin), 'offline restart preserves signed state');
+    };
+}
+
 test('HF001 | 3 → 1 → 3 indexers restore the original TXV after an isolated admin fork', async t => {
     const legacy = await loadLegacyRelease(await t.tmp());
     t.comment(`Legacy source is trac-msb ${legacy.version} at ${legacy.commit}`);
@@ -263,6 +333,7 @@ test('HF001 | 3 → 1 → 3 indexers restore the original TXV after an isolated 
     const State = await upgrade(t, legacy, network, { adminOnly: true });
     await assertMembership(t, network, keys.slice(0, 1));
     await assertWindow(t, network, null, adminTxv, null);
+    const checkRestart = await prepareOfflineReader(t, network, State);
 
     const messages = applyStateMessageFactory(admin.wallet, config);
     for (let i = 1; i < indexers.length; i++) {
@@ -299,6 +370,7 @@ test('HF001 | 3 → 1 → 3 indexers restore the original TXV after an isolated 
         t.alike(await state.getSigned(fresh.hash), payload, 'fresh transfer confirmed after maintenance');
         t.alike(await signedHashes(base), hashes, 'signed system and view agree after reopening');
     }
+    await checkRestart();
 });
 
 test('HF001 | transfers signed before the upgrade survive genesis and expire at epoch 1', async t => {

@@ -1,7 +1,7 @@
 import b4a from 'b4a';
 import { HardforkRegistry } from './HardforkRegistry.js';
 import { ForkExecutor } from './ForkExecutor.js';
-import { verifyForkCheckpoint } from './CheckpointVerifier.js';
+import { verifyForkCheckpoint, verifyLocalCheckpoint } from './CheckpointVerifier.js';
 import { advanceToCheckpoint, replicateCheckpoint } from './openCheckpoint.js';
 
 /**
@@ -43,39 +43,52 @@ export class HardforkManager {
         if (!this.enabled) return;
         this.#verified = false;
 
-        const { active } = this.#registry;
-        const { checkpoint } = active;
+        const { checkpoint } = this.#registry.active;
         if (!base.paused || b4a.toString(base.key, 'hex') !== checkpoint.bootstrap) {
             throw new Error('Hardfork initialization requires the paused release bootstrap.');
         }
 
-        const localFork = this.#registry.atSignedLength(base.core.signedLength);
-        if (base.core.length) {
-            if (!localFork) {
-                throw new Error('Unrecognized pre-fork store. Run the transitional release first.');
-            }
-            await verifyForkCheckpoint(base.core, base.view.core, localFork.checkpoint);
+        const local = this.#registry.atSignedLength(base.core.signedLength)?.checkpoint;
+        const pending = !local && base.core.length > 0 ? this.#registry.forks[0].checkpoint : null;
+        if (pending && !matchesForkKeys(base, pending)) {
+            throw new Error('Unrecognized pre-fork store. Run the transitional release first.');
         }
 
-        const onVerified = async () => {
-            await this.#migrateLocal(base.local);
-            this.#verified = true;
-        };
-
         try {
-            if (localFork === active) {
-                await onVerified();
-                base.resume();
-            } else {
-                const timeout = this.#config.bootstrapTimeout;
-                await advanceToCheckpoint(base, checkpoint, connect, timeout, onVerified);
-            }
-
+            await this.#openCheckpoint(base, local, pending, connect);
             base.fastForwardEnabled = true;
         } catch (error) {
             this.#verified = false;
             base.pause();
             throw error;
+        }
+    }
+
+    async #openCheckpoint(base, local, pending, connect) {
+        const { checkpoint } = this.#registry.active;
+        const timeout = this.#config.bootstrapTimeout;
+        const onVerified = async () => {
+            await this.#migrateLocal(base.local);
+            this.#verified = true;
+        };
+
+        let disconnect;
+        try {
+            if (local && !(await verifyLocalCheckpoint(base.core, base.view.core, local))) {
+                disconnect = await connect();
+                await verifyForkCheckpoint(base.core, base.view.core, local, { timeout });
+            }
+
+            if (local === checkpoint) {
+                await onVerified();
+                base.resume();
+                return;
+            }
+
+            disconnect ??= await connect();
+            await advanceToCheckpoint(base, checkpoint, timeout, onVerified, pending);
+        } finally {
+            await disconnect?.();
         }
     }
 
@@ -140,4 +153,12 @@ export class HardforkManager {
             await local.setUserData(markerKey, checkpointHash);
         }
     }
+}
+
+// Rotated keys allow a shorter store to request the missing ACKs. The signed
+// checkpoint and the local view still have to match before apply can resume.
+function matchesForkKeys(base, checkpoint) {
+    if (!base.core.key || !base.view?.core?.key) return false;
+    return b4a.toString(base.core.key, 'hex') === checkpoint.system.key &&
+        b4a.toString(base.view.core.key, 'hex') === checkpoint.view.key;
 }

@@ -192,7 +192,7 @@ async function runFirstFork(t, network) {
     const invalid = { ...checkpoint, view: { ...checkpoint.view, hash: '00'.repeat(32) } };
     await t.exception(() => verifyForkCheckpoint(admin.core, admin.view.core, invalid), /mismatch/);
     await t.exception(() => createForkCheckpoint(admin, plan, admin.signedLength + 1), /signed hardfork prefix/);
-    return { checkpoint, invalid, txv };
+    return { checkpoint, invalid, txv, plan };
 }
 
 test('Successive hardforks preserve signed state for new, returning and offline readers', async t => {
@@ -301,4 +301,67 @@ test('Successive hardforks preserve signed state for new, returning and offline 
         t.alike(migrations, [1, 2, 1, 2], 'fresh store retries only the unfinished step');
         t.is(network.replayed, 0, 'neither store applied pre-fork operations');
     });
+});
+
+test('HF001 | A store on the rotated system can fetch the remaining signed ACKs', async t => {
+    const network = await setupForkNetwork(t);
+    const { admin, nodes, manager, withReader } = network;
+    const { checkpoint, plan } = await runFirstFork(t, network);
+    const fork = { id: 1, previousFork: null, name: 'first', checkpoint };
+    const path = await t.tmp();
+    const mismatchPath = await t.tmp();
+    const delayedPath = await t.tmp();
+
+    // These stores have the rotated keys but miss the ACKs used for the release.
+    for (const directory of [path, mismatchPath, delayedPath]) {
+        await withReader(directory, (reader, attach) => manager(fork).initialize(reader, attach));
+    }
+    await confirm(nodes, 3);
+    const later = await createForkCheckpoint(admin, plan, admin.signedLength);
+    t.is(later.system.key, checkpoint.system.key);
+    t.is(later.view.key, checkpoint.view.key);
+    t.ok(later.system.length > checkpoint.system.length);
+    const release = { ...fork, checkpoint: later };
+
+    await withReader(await t.tmp(), async (reader, attach) => {
+        await manager(release).initialize(reader, attach);
+        t.ok(reader.core.signedLength >= later.system.length, 'control with an empty store');
+    });
+    await withReader(mismatchPath, async (reader, attach) => {
+        const invalid = { ...later, system: { ...later.system, hash: '00'.repeat(32) } };
+        const rejected = manager({ ...fork, checkpoint: invalid, migrate: () => t.fail('unexpected migration') });
+        let disconnected = false;
+        const connect = () => {
+            const stop = attach();
+            return () => {
+                stop();
+                disconnected = true;
+            };
+        };
+        await t.exception(() => rejected.initialize(reader, connect), /checkpoint mismatch/);
+        t.ok(disconnected, 'temporary replication closed on mismatch');
+        t.ok(reader.paused, 'matching keys cannot authorize a different history');
+        t.exception(() => rejected.assertApplicable(admin.view, admin), /before the HF1/);
+    });
+    await withReader(path, async (reader, attach) => {
+        t.is(b4a.toString(reader.core.key, 'hex'), later.system.key);
+        t.ok(reader.core.signedLength < later.system.length, 'the local signed prefix is short');
+        const wrongView = { ...later, view: { ...later.view, key: plan.view.key } };
+        const wrongFork = manager({ ...fork, checkpoint: wrongView });
+        const noConnect = () => t.fail('a different view must block catch-up');
+        await t.exception(() => wrongFork.initialize(reader, noConnect), /Unrecognized pre-fork store/);
+        await manager(release).initialize(reader, attach);
+        t.ok(reader.core.signedLength >= later.system.length, 'the reader caught up to the pinned ACKs');
+        t.absent(reader.paused);
+        await verifyForkCheckpoint(reader.core, reader.view.core, later);
+    });
+
+    await confirm(nodes, 2);
+    const next = await network.runFork({ id: 2, previousFork: 1, name: 'second' });
+    await withReader(delayedPath, async (reader, attach) => {
+        await manager(release, next).initialize(reader, attach);
+        t.is(b4a.toString(reader.core.key, 'hex'), next.checkpoint.system.key, 'a late reader can reach HF002');
+        await verifyForkCheckpoint(reader.core, reader.view.core, later);
+    });
+    t.is(network.replayed, 0, 'catch-up never replayed pre-fork operations');
 });
