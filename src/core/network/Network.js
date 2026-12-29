@@ -107,7 +107,19 @@ class Network extends ReadyResource {
     }
 
     async _open() {
-        this.#logger.info('Network initialization...');        
+        try {
+            await this.#initialize();
+        } catch (error) {
+            // A failed ready() skips the normal close hook, even when MSB calls close().
+            await this._close().catch(closeError => {
+                this.#logger.error(`Network startup cleanup failed: ${closeError.message}`);
+            });
+            throw error;
+        }
+    }
+
+    async #initialize() {
+        this.#logger.info('Network initialization...');
 
         this.#assertCanReplicate();
         const { wallet: wrappedWallet, keyPair } = await this.#getOrGenerateWallet();
@@ -193,8 +205,8 @@ class Network extends ReadyResource {
         this.#closing = true;
         this.#detachStateListeners();
         clearTimeout(this.#membershipRetry);
-        await this.#epochCoordinatorService.close();
-        await this.#epochAppenderSelector.close();
+        await this.#epochCoordinatorService?.close();
+        await this.#epochAppenderSelector?.close();
         await this.transactionPoolService.stop();
         await sleep(100);
         await this.#validatorObserverService.stop();
@@ -203,8 +215,8 @@ class Network extends ReadyResource {
         this.#validatorPendingRequestService.close();
         this.#transactionCommitService.close();
         this.#indexerPendingRequestService.close();
-        await this.#indexerConnectionManager.close();
-        await this.#validatorConnectionManager.close()
+        await this.#indexerConnectionManager?.close();
+        await this.#validatorConnectionManager?.close();
         const swarm = this.#swarm;
         if (swarm) {
             swarm.removeAllListeners('connection');

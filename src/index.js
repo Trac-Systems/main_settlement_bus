@@ -92,10 +92,22 @@ export class MainSettlementBus extends ReadyResource {
     }
 
     async _open() {
-        this.#state = new State(this.#store, this.#wallet, this.#config);
-        this.#network = new Network(this.#state, this.#store, this.#config, this.#wallet);
+        try {
+            await this.#initialize();
+        } catch (error) {
+            // ready-resource skips _close() when _open() rejects.
+            await this.#closeResources().catch(closeError => {
+                console.error('Failed to clean up after MSB startup:', closeError);
+            });
+            throw error;
+        }
+    }
 
+    async #initialize() {
+        this.#state = new State(this.#store, this.#wallet, this.#config);
         await this.#state.ready();
+
+        this.#network = new Network(this.#state, this.#store, this.#config, this.#wallet);
         await this.#network.ready();
 
         console.log(hypercoreStallfixLine('MSB', this.#state.base.core));
@@ -124,21 +136,23 @@ export class MainSettlementBus extends ReadyResource {
 
     async _close() {
         console.log("Closing everything gracefully... This may take a moment.");
+        await this.#closeResources();
+    }
 
+    async #closeResources() {
         this.#replicationGuard?.stop();
-        await this.#network.close();
-
-        await sleep(100);
-
-        await this.#state.close();
-
-        await sleep(100);
-
-        if (this.#store !== null) {
-            await this.#store.close();
+        let failure;
+        // Release the store even if an earlier component fails to close.
+        for (const resource of [this.#network, this.#state, this.#store]) {
+            if (!resource) continue;
+            try {
+                await resource.close();
+                await sleep(100);
+            } catch (error) {
+                failure ??= error;
+            }
         }
-
-        await sleep(100);
+        if (failure) throw failure;
     }
 
     /**

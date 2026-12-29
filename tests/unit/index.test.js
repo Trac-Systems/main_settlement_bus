@@ -1,5 +1,6 @@
 import { test } from 'brittle';
 import sinon from 'sinon';
+import Corestore from 'corestore';
 import EventEmitter from 'bare-events';
 import b4a from 'b4a';
 import tracCryptoApi from 'trac-crypto-api';
@@ -23,7 +24,7 @@ import { errorMessageIncludes } from '../helpers/regexHelper.js';
 
 const isBareRuntime = typeof globalThis.Bare !== 'undefined';
 
-async function loadMainSettlementBus({ files = {} } = {}) {
+async function loadMainSettlementBus({ files = {}, stateOverrides = {} } = {}) {
     const { default: esmock } = await import('esmock');
     let stateInstance = null;
     let networkInstance = null;
@@ -61,6 +62,7 @@ async function loadMainSettlementBus({ files = {} } = {}) {
             this.isIndexer = sinon.stub().returns(false);
             this.getUnsignedLength = sinon.stub().returns(0);
             this.getSignedLength = sinon.stub().returns(0);
+            Object.assign(this, stateOverrides);
             stateInstance = this;
         }
     }
@@ -288,6 +290,42 @@ if (isBareRuntime) {
         t.is(metadata.size, 0);
         t.ok(files.appendWhitelistAddress.secondCall.calledWith(first, 7));
         t.ok(state.appendWhitelist.calledOnce);
+    });
+
+    test('MainSettlementBus releases the store after a missing checkpoint aborts startup', async t => {
+        const { default: esmock } = await import('esmock');
+        const { loadRelease } = await import('../helpers/hardfork.js');
+        const config = overrideConfig({ storesDirectory: await t.tmp(), enableWallet: false });
+        const State = await loadRelease(config, [{ id: 1, previousFork: null, name: 'first', checkpoint: null }]);
+        const { MainSettlementBus } = await esmock('../../src/index.js', {
+            '../../src/core/state/State.js': { default: State },
+        });
+
+        const msb = new MainSettlementBus(config);
+        await t.exception(() => msb.ready(), /Missing signed hardfork checkpoint for HF1/);
+        await msb.close();
+
+        const reopened = new Corestore(config.storesFullPath);
+        t.teardown(() => reopened.close());
+        await reopened.ready();
+        t.ok(reopened.opened, 'another store can open the same directory in this process');
+    });
+
+    test('MainSettlementBus preserves the startup error and releases the store if State.close fails', async t => {
+        const failure = new Error('Admin lookup failed');
+        const loaded = await loadMainSettlementBus({ stateOverrides: {
+            getAdminEntry: sinon.stub().rejects(failure),
+            close: sinon.stub().rejects(new Error('State cleanup failed')),
+        } });
+        const log = sinon.stub(console, 'error');
+        t.teardown(() => log.restore());
+        const msb = new loaded.MainSettlementBus(buildConfig());
+        t.is(await msb.ready().catch(error => error), failure);
+        await msb.close();
+        t.ok(loaded.network.close.calledOnce);
+        t.ok(loaded.state.close.calledOnce);
+        t.ok(loaded.store.close.calledOnce);
+        t.ok(log.calledOnce);
     });
 
     test('MainSettlementBus logs local autobase role status', async t => {

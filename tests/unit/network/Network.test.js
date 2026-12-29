@@ -58,7 +58,7 @@ function createMockConnection(publicKeyHex, { withProtocolSession = true, withCo
     };
 }
 
-async function loadNetwork({ isIndexer = false, currentEpoch = null, indexerCount = 0, walletAddress = 'trac_test', state: providedState = null } = {}) {
+async function loadNetwork({ isIndexer = false, currentEpoch = null, indexerCount = 0, walletAddress = 'trac_test', state: providedState = null, open = true } = {}) {
     const { default: esmock } = await import('esmock');
     let swarmInstance = null;
     let validatorConnectionManagerInstance = null;
@@ -312,7 +312,7 @@ async function loadNetwork({ isIndexer = false, currentEpoch = null, indexerCoun
     state.getCurrentEpoch = async () => currentEpoch;
     state.isAdminAddress = async () => false;
     const network = new Network(state, store, config, wallet);
-    await network.ready()
+    if (open) await network.ready();
 
     return {
         network,
@@ -335,6 +335,20 @@ if (isBareRuntime) {
         t.pass('skipped in Bare because esmock depends on node:module');
     });
 } else {
+    test('Network releases partially opened resources if startup fails after creating the swarm', async t => {
+        const { network, state, epochAppenderSelector } = await loadNetwork({ open: false });
+        const failure = new Error('Unable to read membership');
+        let swarm;
+        state.indexerCount = async () => {
+            swarm = network.swarm;
+            throw failure;
+        };
+        t.is(await network.ready().catch(error => error), failure, 'preserves the startup error');
+        await network.close();
+        t.ok(epochAppenderSelector.close.calledOnce);
+        t.ok(swarm.destroy.calledOnce);
+    });
+
     test('Network rejoins a retained peer without explicit retries', async t => {
         const { network, swarmInstance } = await loadNetwork();
         t.teardown(() => network.close());
