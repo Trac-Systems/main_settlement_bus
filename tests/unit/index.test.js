@@ -4,7 +4,11 @@ import EventEmitter from 'bare-events';
 import b4a from 'b4a';
 import tracCryptoApi from 'trac-crypto-api';
 import { WalletProvider } from 'trac-wallet';
-import { OperationType } from '../../src/utils/constants.js';
+import { NetworkResultCode, OperationType } from '../../src/utils/constants.js';
+import { handleBroadcastTransaction } from '../../rpc/handlers.js';
+import { applyStateMessageFactory } from '../../src/messages/state/applyStateMessageFactory.js';
+import { $TNK } from '../../src/core/state/utils/balance.js';
+import ValidatorMessageOrchestrator from '../../src/core/network/services/ValidatorMessageOrchestrator.js';
 import { ValidationError } from '../../src/utils/errors.js';
 import {
     encodeConsensusConfig,
@@ -871,5 +875,57 @@ if (isBareRuntime) {
         t.ok(loaded.state.append.notCalled);
 
         await msb.close();
+    });
+
+    function postBroadcast(msbInstance, request) {
+        return new Promise(resolve => {
+            const req = new EventEmitter();
+            handleBroadcastTransaction({ req, msbInstance, respond: (status, body) => resolve({ status, body }) });
+            const payload = b4a.toString(b4a.from(JSON.stringify(request)), 'base64');
+            req.emit('data', b4a.from(JSON.stringify({ payload })));
+            req.emit('end');
+        });
+    }
+
+    test('RPC | TXV expiry survives a remote V1 response', async t => {
+        const config = overrideConfig({ enableRoleRequester: false, enableWallet: false, replicationStallTimeout: 0 });
+        const sender = await createWallet(config);
+        const validator = await new WalletProvider(config).generate({ derivationPath: config.derivationPath });
+        const fixture = await loadMainSettlementBus();
+        const bus = new fixture.MainSettlementBus(config);
+        t.teardown(() => bus.close());
+        await bus.ready();
+
+        const old = b4a.alloc(32, 22);
+        const current = b4a.alloc(32, 33);
+        const transfer = await applyStateMessageFactory(sender, config).buildPartialTransferOperationMessage(
+            sender.address, validator.address, $TNK(1n), old, 'json'
+        );
+        const session = { preferredProtocol: 'v1', supportedProtocols: { V1: 'v1', LEGACY: 'legacy' } };
+        const manager = {
+            connectedPeers: () => [validator.publicKey.toString('hex')],
+            getConnection: () => ({ protocolSessions: { validator: session } }),
+            sendSingleMessage: sinon.stub().resolves(NetworkResultCode.RESULT_CODE_TX_EXPIRED),
+            remove: sinon.spy(),
+        };
+        Object.assign(fixture.state, {
+            get: async () => null,
+            getTxvWindow: async () => ({ current, previous: null }),
+            isValidatorAddress: async () => true,
+            getNodeEntryUnsigned: async () => ({ balance: $TNK(100n) }),
+        });
+        fixture.network.validatorMessageOrchestrator = new ValidatorMessageOrchestrator(
+            manager, fixture.state, config, sender
+        );
+
+        const expired = { status: 400, body: { error: 'Transaction has expired.' } };
+        t.alike(await postBroadcast(bus, transfer), expired, 'local TRANSFER as control');
+        t.ok(manager.sendSingleMessage.notCalled);
+
+        // Still valid locally, but the validator has advanced one epoch before publication.
+        fixture.state.getTxvWindow = async () => ({ current, previous: old });
+        t.alike(await postBroadcast(bus, transfer), expired, 'remote TX_EXPIRED');
+        t.ok(manager.sendSingleMessage.calledOnce, 'no retry with the expired signature');
+        t.ok(manager.remove.notCalled, 'the validator stays in the pool');
     });
 }
