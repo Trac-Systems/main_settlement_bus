@@ -195,26 +195,41 @@ class Network extends ReadyResource {
     async _close() {
         this.#logger.info('Network: closing gracefully...');
         this.#closing = true;
-        this.#detachStateListeners();
         clearTimeout(this.#membershipRetry);
-        await this.#epochCoordinatorService?.close();
-        await this.#epochAppenderSelector?.close();
-        await this.transactionPoolService.stop();
-        await sleep(100);
-        await this.#validatorObserverService.stop();
 
-        this.cleanupPendingConnections();
-        this.#validatorPendingRequestService.close();
-        this.#transactionCommitService.close();
-        this.#indexerPendingRequestService.close();
-        await this.#indexerConnectionManager?.close();
-        await this.#validatorConnectionManager?.close();
+        // MSB closes State and Corestore next, even when a network service fails to stop.
+        let failure;
+        const attempt = async step => {
+            try {
+                await step();
+            } catch (error) {
+                failure ??= error;
+            }
+        };
+
+        await attempt(() => this.#detachStateListeners());
+        await attempt(() => this.#epochCoordinatorService?.close());
+        await attempt(() => this.#epochAppenderSelector?.close());
+        await attempt(() => this.transactionPoolService.stop());
+        await sleep(100);
+        await attempt(() => this.#validatorObserverService.stop());
+
+        await attempt(() => this.cleanupPendingConnections());
+        await attempt(() => this.#validatorPendingRequestService.close());
+        await attempt(() => this.#transactionCommitService.close());
+        await attempt(() => this.#indexerPendingRequestService.close());
+        await attempt(() => this.#indexerConnectionManager?.close());
+        await attempt(() => this.#validatorConnectionManager?.close());
+
         const swarm = this.#swarm;
         if (swarm) {
-            swarm.removeAllListeners('connection');
-            await swarm.destroy();
-            if (this.#swarm === swarm) this.#swarm = null;
+            await attempt(() => swarm.removeAllListeners('connection'));
+            await attempt(async () => {
+                await swarm.destroy();
+                if (this.#swarm === swarm) this.#swarm = null;
+            });
         }
+        if (failure) throw failure;
     }
 
     #handleConsensusSessionClosed(connection) {

@@ -349,6 +349,40 @@ if (isBareRuntime) {
         t.ok(swarm.destroy.calledOnce);
     });
 
+    test('Network releases remaining resources when the epoch coordinator fails to close', async t => {
+        const { network, epochCoordinatorServiceInstance, epochAppenderSelector, swarmInstance,
+            validatorConnectionManagerInstance, indexerConnectionManagerInstance } = await loadNetwork();
+        const failure = new Error('Failed to close VDF service');
+        sinon.stub(epochCoordinatorServiceInstance, 'close').rejects(failure);
+        const pool = sinon.spy(network.transactionPoolService, 'stop');
+        const observer = sinon.spy(network.validatorObserverService, 'stop');
+        const indexers = sinon.spy(indexerConnectionManagerInstance, 'close');
+        const validators = sinon.spy(validatorConnectionManagerInstance, 'close');
+
+        t.is(await network.close().catch(error => error), failure, 'returns the coordinator error');
+        t.ok(epochAppenderSelector.close.calledOnce, 'closes the selector');
+        t.ok(pool.calledOnce, 'stops the transaction pool');
+        t.ok(observer.calledOnce, 'stops the validator observer');
+        t.ok(indexers.calledOnce, 'closes the indexer manager');
+        t.ok(validators.calledOnce, 'closes the validator manager');
+        t.ok(swarmInstance.destroy.calledOnce, 'destroys the swarm');
+        t.is(network.swarm, null);
+    });
+
+    test('Network preserves the first close error across synchronous and asynchronous failures', async t => {
+        const { network, validatorPendingRequestServiceInstance, indexerPendingRequestServiceInstance,
+            indexerConnectionManagerInstance, validatorConnectionManagerInstance, swarmInstance } = await loadNetwork();
+        const failure = new Error('Failed to close pending requests');
+        const pending = sinon.stub(validatorPendingRequestServiceInstance, 'close').throws(failure);
+        const indexerRequests = sinon.spy(indexerPendingRequestServiceInstance, 'close');
+        const indexers = sinon.stub(indexerConnectionManagerInstance, 'close').rejects(new Error('Indexer close failed'));
+        const validators = sinon.spy(validatorConnectionManagerInstance, 'close');
+
+        t.is(await network.close().catch(error => error), failure);
+        await t.execution(() => sinon.assert.callOrder(pending, indexerRequests, indexers, validators, swarmInstance.destroy));
+        t.ok(swarmInstance.destroy.calledOnce);
+    });
+
     test('Network rejoins a retained peer without explicit retries', async t => {
         const { network, swarmInstance } = await loadNetwork();
         t.teardown(() => network.close());
