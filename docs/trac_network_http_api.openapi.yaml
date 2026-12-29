@@ -356,6 +356,8 @@ paths:
                 streamError:
                   value:
                     error: Request stream failed during body transfer.
+        "503":
+          $ref: "#/components/responses/TransactionExpiryMismatch"
 
   /v1/htlc:
     post:
@@ -386,6 +388,8 @@ paths:
           $ref: "#/components/responses/BroadcastFailed"
         "500":
           $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/TransactionExpiryMismatch"
 
   /v1/htlc/{id}:
     get:
@@ -448,6 +452,8 @@ paths:
           $ref: "#/components/responses/BroadcastFailed"
         "500":
           $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/TransactionExpiryMismatch"
 
   /v1/htlc/{id}/refund:
     post:
@@ -480,6 +486,8 @@ paths:
           $ref: "#/components/responses/BroadcastFailed"
         "500":
           $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/TransactionExpiryMismatch"
 
   /v1/tx-hashes/{start_confirmed_length}/{end_confirmed_length}:
     get:
@@ -881,6 +889,18 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
+    TransactionExpiryMismatch:
+      description: |
+        A validator reported that the transaction expired, but the RPC node still
+        considers it valid. The RPC node ran out of retries or eligible validators.
+        Wait for synchronization, then retry the same signed transaction if it is
+        still valid. If the RPC node confirms expiry, it returns HTTP 400.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error: RPC and validator disagree on transaction expiry. Retry after synchronization.
     InternalServerError:
       description: Internal server error.
       content:
