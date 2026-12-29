@@ -50,7 +50,7 @@ async function confirm(nodes, rounds) {
     }
 }
 
-async function setupForkNetwork(t) {
+async function setupForkNetwork(t, { bootstrapTimeout = 5_000 } = {}) {
     const wallet = await createWallet();
     const nodes = [];
     const streams = [];
@@ -98,7 +98,7 @@ async function setupForkNetwork(t) {
     await confirm(nodes, 3);
 
     function manager(...forks) {
-        const readerConfig = overrideConfig({ bootstrap: admin.key, bootstrapTimeout: 5000 });
+        const readerConfig = overrideConfig({ bootstrap: admin.key, bootstrapTimeout });
         const release = { bootstrap: b4a.toString(admin.key, 'hex'), networkId: config.networkId, forks };
         return new HardforkManager(readerConfig, [release]);
     }
@@ -364,4 +364,52 @@ test('HF001 | A store on the rotated system can fetch the remaining signed ACKs'
         await verifyForkCheckpoint(reader.core, reader.view.core, later);
     });
     t.is(network.replayed, 0, 'catch-up never replayed pre-fork operations');
+});
+
+test('HF001 | verification waits for a missing view block within bootstrapTimeout', async t => {
+    const network = await setupForkNetwork(t, { bootstrapTimeout: 20_000 });
+    const { admin, nodes, manager, withReader } = network;
+    const { checkpoint } = await runFirstFork(t, network);
+    const fork = { id: 1, previousFork: null, name: 'first', checkpoint };
+    const path = await t.tmp();
+
+    // Fast-forward reads the latest block, leaving the checkpoint block sparse.
+    for (let i = 0; i < 5; i++) {
+        await admin.append(b4a.from('after'));
+        await sync(nodes);
+    }
+    await confirm(nodes, 3);
+
+    await withReader(path, async (reader, attach) => {
+        let disconnect;
+        let reconnect;
+        const runFastForward = reader._runFastForward.bind(reader);
+        reader._runFastForward = async (...args) => {
+            const result = await runFastForward(...args);
+            disconnect();
+            disconnect = null;
+            const view = reader.store.get({ key: b4a.from(checkpoint.view.key, 'hex') });
+            try {
+                await view.ready();
+                t.absent(await view.has(checkpoint.view.length - 1), 'the historical block needs replication');
+            } finally {
+                await view.close();
+            }
+
+            // Return after the verifier's default 10 s but before the configured limit.
+            reconnect = setTimeout(() => { disconnect = attach(); }, 11_000);
+            return result;
+        };
+
+        await manager(fork).initialize(reader, () => {
+            disconnect = attach();
+            return () => {
+                clearTimeout(reconnect);
+                disconnect?.();
+            };
+        });
+        t.ok(!reader.paused && reader.fastForwardEnabled, 'verification resumed the reader');
+        t.ok(await reader.view.core.has(checkpoint.view.length - 1), 'the historical block was restored');
+    });
+    await withReader(path, reader => manager(fork).initialize(reader, () => t.fail('restart should stay offline')));
 });

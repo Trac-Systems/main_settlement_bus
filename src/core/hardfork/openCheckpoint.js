@@ -24,11 +24,12 @@ export function replicateCheckpoint(store, config) {
  *
  * @param {import('autobase')} base
  * @param {import('./CheckpointVerifier.js').ForkCheckpoint} checkpoint
- * @param {number} timeout Bootstrap timeout in milliseconds.
+ * @param {number} timeout Bootstrap timeout in milliseconds for each missing block.
  * @param {() => Promise<void>} onVerified Runs local migrations before resuming.
  * @param {import('./CheckpointVerifier.js').ForkCheckpoint|null} pending Earlier checkpoint awaiting ACKs.
  */
 export async function advanceToCheckpoint(base, checkpoint, timeout, onVerified, pending) {
+    const readOptions = { timeout };
     const systemKey = b4a.from(checkpoint.system.key, 'hex');
     const system = base.store.get({ key: systemKey, active: true });
     const view = base.store.get({ key: b4a.from(checkpoint.view.key, 'hex') });
@@ -37,7 +38,7 @@ export async function advanceToCheckpoint(base, checkpoint, timeout, onVerified,
         // FastForward takes the current length immediately for a nonempty core.
         // Wait for the pinned block on the replicated core, outside the paused batch.
         if (system.signedLength < checkpoint.system.length) {
-            await system.get(checkpoint.system.length - 1, { timeout });
+            await system.get(checkpoint.system.length - 1, readOptions);
         }
 
         const fastForward = new FastForward(base, systemKey, { verified: false, force: true, timeout });
@@ -45,9 +46,9 @@ export async function advanceToCheckpoint(base, checkpoint, timeout, onVerified,
 
         validateFastForwardTarget(base, checkpoint, systemKey);
         // A reader can miss the final ACKs of HF001 and return after a later fork.
-        if (pending && pending !== checkpoint) await verifyForkCheckpoint(system, view, pending);
-        await verifyForkCheckpoint(system, view, checkpoint);
-        if (base.core.length) await verifyViewContinuity(base.view.core, view);
+        if (pending && pending !== checkpoint) await verifyForkCheckpoint(system, view, pending, readOptions);
+        await verifyForkCheckpoint(system, view, checkpoint, readOptions);
+        if (base.core.length) await verifyViewContinuity(base.view.core, view, readOptions);
     } finally {
         await Promise.all([view.close(), system.close()]);
     }
@@ -55,7 +56,7 @@ export async function advanceToCheckpoint(base, checkpoint, timeout, onVerified,
     await onVerified();
     base.resume();
     await base.update();
-    await verifyForkCheckpoint(base.core, base.view.core, checkpoint);
+    await verifyForkCheckpoint(base.core, base.view.core, checkpoint, readOptions);
 }
 
 function validateFastForwardTarget(base, checkpoint, systemKey) {

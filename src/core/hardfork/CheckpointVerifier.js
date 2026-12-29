@@ -80,15 +80,19 @@ function validateForkResult(base, plan, length) {
 /**
  * Checks the full local view, including writes signed since the last checkpoint.
  * Both cores must have the same tree hash at the local signed length.
+ *
+ * @param {import('hypercore')} local
+ * @param {import('hypercore')} target
+ * @param {{timeout?: number}} [options] Timeout for each missing block in milliseconds.
  */
-export async function verifyViewContinuity(local, target) {
+export async function verifyViewContinuity(local, target, { timeout = READ_TIMEOUT_MS } = {}) {
     const length = local.signedLength;
     if (length !== local.length || !length || target.signedLength < length) {
         throw new Error('Cannot advance an unsigned or divergent MSB view.');
     }
 
-    const localHash = await readSignedPrefixHash(local, length);
-    const targetHash = await readSignedPrefixHash(target, length);
+    const localHash = await readSignedPrefixHash(local, length, { timeout });
+    const targetHash = await readSignedPrefixHash(target, length, { timeout });
     if (localHash !== targetHash) {
         throw new Error('Cannot advance an unsigned or divergent MSB view.');
     }
@@ -168,7 +172,7 @@ async function readSignedCheckpoint(system, view, length, admin, { wait, timeout
     }
 }
 
-async function readSignedPrefixHash(core, length, options = { timeout: READ_TIMEOUT_MS }) {
+async function readSignedPrefixHash(core, length, options) {
     if (!Number.isSafeInteger(length) || length < 1 || core.signedLength < length) {
         throw new Error('Missing signed hardfork prefix.');
     }

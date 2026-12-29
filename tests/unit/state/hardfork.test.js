@@ -173,11 +173,13 @@ test('Hardfork manager gates apply until the configured network and checkpoint a
 });
 
 test('Advancing checks the complete local view including writes after the old fork', async t => {
+    const timeouts = [];
     const core = (length, hash) => ({
         length,
         signedLength: length,
-        async get(index) {
+        async get(index, options) {
             t.is(index, 6);
+            timeouts.push(options.timeout);
         },
         async treeHash(prefixLength) {
             t.is(prefixLength, 7);
@@ -186,7 +188,8 @@ test('Advancing checks the complete local view including writes after the old fo
     });
 
     const local = core(7, 1);
-    await verifyViewContinuity(local, core(10, 1));
+    await verifyViewContinuity(local, core(10, 1), { timeout: 18_000 });
+    t.alike(timeouts, [18_000, 18_000], 'both signed prefixes use the configured timeout');
     await t.exception(() => verifyViewContinuity(local, core(10, 2)), /divergent/);
     await t.exception(() => verifyViewContinuity(local, core(6, 1)), /divergent/);
     await t.exception(() => verifyViewContinuity({ ...local, length: 8 }, core(10, 1)), /unsigned/);
