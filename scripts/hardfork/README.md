@@ -514,6 +514,17 @@ After genesis, `GET /v1/txv` returns the latest signed epoch proof hash
 as a hex string. Autobase can still replace an unsigned local proposal.
 The broadcast handler and transaction pool check both valid TXVs against
 the current local view. A TXV outside the window yields `TX_EXPIRED`.
-RPC returns HTTP 400 with `Transaction has expired.` The client must
-fetch a new TXV and sign the transaction again. Contracts return `FAILURE`
-and apply the existing penalty rules.
+Contracts return `FAILURE` and apply the existing penalty rules.
+
+When a V1 validator reports `TX_EXPIRED`, RPC checks its local window
+again. For HTLC operations it also rechecks the settlement rules. If the
+operation is still valid, RPC tries another eligible validator within
+`maxRetries`, keeping the original signed transaction and the connection
+to the first validator.
+
+- **HTTP 400** with `Transaction has expired.` means local validation
+  confirmed expiry. For an expired TXV, fetch a new TXV and sign again.
+  A new signature cannot extend an HTLC claim deadline.
+- **HTTP 503** with `RPC and validator disagree on transaction expiry.`
+  means RPC ran out of eligible validators or retries. Wait for synchronization
+  and retry the same signed transaction if it is still valid.

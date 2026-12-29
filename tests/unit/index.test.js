@@ -19,7 +19,7 @@ import { decodeVdfConfig } from '../../src/codecs/consensus/v1/vdfConfigCodec.js
 import { addressToBuffer } from '../../src/core/state/utils/address.js';
 import { createMessage } from '../../src/utils/buffer.js';
 import { overrideConfig } from '../helpers/config.js';
-import { testKeyPair1 } from '../fixtures/apply.fixtures.js';
+import { testKeyPair1, testKeyPair2 } from '../fixtures/apply.fixtures.js';
 import { errorMessageIncludes } from '../helpers/regexHelper.js';
 
 const isBareRuntime = typeof globalThis.Bare !== 'undefined';
@@ -925,7 +925,7 @@ if (isBareRuntime) {
         });
     }
 
-    test('RPC | TXV expiry survives TX validation and a remote V1 response', async t => {
+    test('RPC | only locally confirmed TXV expiry returns HTTP 400', async t => {
         const config = overrideConfig({ enableRoleRequester: false, enableWallet: false, replicationStallTimeout: 0 });
         const sender = await createWallet(config);
         const validator = await new WalletProvider(config).generate({ derivationPath: config.derivationPath });
@@ -947,6 +947,8 @@ if (isBareRuntime) {
             connectedPeers: () => [validator.publicKey.toString('hex')],
             getConnection: () => ({ protocolSessions: { validator: session } }),
             sendSingleMessage: sinon.stub().resolves(NetworkResultCode.RESULT_CODE_TX_EXPIRED),
+            incrementSentCount: sinon.spy(),
+            getSentCount: () => 1,
             remove: sinon.spy(),
         };
         Object.assign(fixture.state, {
@@ -968,10 +970,34 @@ if (isBareRuntime) {
         }, 'other TX validation failures retain the previous response');
         t.ok(manager.sendSingleMessage.notCalled);
 
-        // Still valid locally, but the validator has advanced one epoch before publication.
+        // The signed transfer is still in the local window, but no other validator is connected.
         fixture.state.getTxvWindow = async () => ({ current, previous: old });
-        t.alike(await postBroadcast(bus, transfer), expired, 'remote TX_EXPIRED');
-        t.ok(manager.sendSingleMessage.calledOnce, 'no retry with the expired signature');
+        const mismatch = await postBroadcast(bus, transfer);
+        t.is(mismatch.status, 503);
+        t.ok(mismatch.body.error.includes('Retry after synchronization.'));
+        t.ok(manager.sendSingleMessage.calledOnce, 'no retry to the same validator');
+
+        // The window can also advance locally while waiting for the remote response.
+        fixture.state.getTxvWindow = sinon.stub()
+            .onFirstCall().resolves({ current, previous: old })
+            .onSecondCall().resolves({ current: b4a.alloc(32, 44), previous: current });
+        t.alike(await postBroadcast(bus, transfer), expired, 'local recheck confirms the remote expiry');
+        t.ok(manager.sendSingleMessage.calledTwice, 'a new submission can use the validator again');
+
+        // A single POST succeeds when a second validator recognizes the current TXV.
+        const fresh = await applyStateMessageFactory(sender, config).buildPartialTransferOperationMessage(
+            sender.address, validator.address, $TNK(1n), current, 'json'
+        );
+        fixture.state.getTxvWindow = async () => ({ current, previous: old });
+        fixture.state.waitForUnsigned = sinon.stub().resolves(true);
+        manager.connectedPeers = () => [validator.publicKey.toString('hex'), testKeyPair2.publicKey];
+        manager.sendSingleMessage.resetHistory();
+        manager.sendSingleMessage.onSecondCall().resolves(NetworkResultCode.RESULT_CODE_OK);
+        const accepted = await postBroadcast(bus, fresh);
+        t.is(accepted.status, 200);
+        t.is(accepted.body.result.tx, fresh.tro.tx);
+        t.ok(manager.sendSingleMessage.calledTwice);
+        t.not(manager.sendSingleMessage.firstCall.args[1], manager.sendSingleMessage.secondCall.args[1]);
         t.ok(manager.remove.notCalled, 'the validator stays in the pool');
     });
 }

@@ -1,8 +1,17 @@
 import { hook, test } from 'brittle';
 import sinon from 'sinon';
+import b4a from 'b4a';
+import tracCryptoApi from 'trac-crypto-api';
 import ValidatorMessageOrchestrator from '../../../../src/core/network/services/ValidatorMessageOrchestrator.js';
 import State from '../../../../src/core/state/State.js';
-import { OperationType, NetworkResultCode } from '../../../../src/utils/constants.js';
+import { EntryType, OperationType, NetworkResultCode } from '../../../../src/utils/constants.js';
+import { TransactionExpiryMismatchError } from '../../../../src/utils/errors.js';
+import { applyStateMessageFactory } from '../../../../src/messages/state/applyStateMessageFactory.js';
+import { addressToBuffer } from '../../../../src/core/state/utils/address.js';
+import * as escrowEntryUtils from '../../../../src/core/state/utils/escrowEntry.js';
+import { bigIntToBuffer, uint64ToBuffer } from '../../../../src/utils/buffer.js';
+import { normalizeDecodedPayloadForJson } from '../../../../src/utils/normalizers.js';
+import { createState, DEFAULT_TX_VALIDITY, expectSharedValidatorError } from '../utils/sharedValidatorTestUtils.js';
 import { testKeyPair1, testKeyPair2, testKeyPair3 } from '../../../fixtures/apply.fixtures.js';
 import { publicKeyToAddress } from '../../../../src/utils/helpers.js';
 import { PeerConnectionManagerError } from '../../../../src/core/network/shared/PeerConnectionManager.js';
@@ -159,6 +168,81 @@ test('ValidatorMessageOrchestrator.send V1 matrix: TX_ALREADY_PENDING -> NO_ROTA
     t.is(validatorConnectionManager.sendSingleMessage.callCount, 1);
     t.is(validatorConnectionManager.remove.callCount, 0);
     t.is(validatorConnectionManager.incrementSentCount.callCount, 0);
+});
+
+for (const previous of [false, true]) {
+    test(`ValidatorMessageOrchestrator retries a locally valid ${previous ? 'previous' : 'current'} TXV on a different validator`, async t => {
+        const wallet = await createWallet(config);
+        const message = createTransferMessage(config, wallet);
+        const txv = b4a.from(message.tro.txv, 'hex');
+        const state = {
+            isValidatorAddress: async () => true,
+            getTxvWindow: async () => previous
+                ? { current: b4a.alloc(32, 1), previous: txv }
+                : { current: txv, previous: null },
+        };
+        const manager = createValidatorConnectionManager({ connectedPeers: [VALIDATOR_KEY, testKeyPair3.publicKey] });
+        const send = manager.sendSingleMessage;
+        const expired = NetworkResultCode.RESULT_CODE_TX_EXPIRED;
+        if (previous) send.onFirstCall().rejects(new V1ProtocolError(expired, 'Transaction has expired.'));
+        else send.onFirstCall().resolves(expired);
+        const orchestrator = new ValidatorMessageOrchestrator(manager, state, config, wallet);
+
+        t.ok(await orchestrator.send(message));
+        t.ok(send.calledTwice);
+        t.not(send.firstCall.args[1], send.secondCall.args[1]);
+        t.alike(send.firstCall.args[0].broadcast_transaction_request.data,
+            send.secondCall.args[0].broadcast_transaction_request.data, 'same signed bytes');
+        t.ok(manager.incrementSentCount.calledOnceWithExactly(send.secondCall.args[1]));
+        t.ok(manager.remove.notCalled);
+    });
+}
+
+test('ValidatorMessageOrchestrator bounds expiry retries by eligible validators and maxRetries', async t => {
+    const wallet = await createWallet(config);
+    const message = createTransferMessage(config, wallet);
+    const state = createState({ txValidity: b4a.from(message.tro.txv, 'hex'), isValidatorAddress: async () => true });
+    for (const maxRetries of [0, 3]) {
+        const manager = createValidatorConnectionManager({
+            connectedPeers: [testKeyPair1.publicKey, VALIDATOR_KEY, testKeyPair3.publicKey],
+            sendSingleMessage: sinon.stub().resolves(NetworkResultCode.RESULT_CODE_TX_EXPIRED),
+        });
+        const orchestrator = new ValidatorMessageOrchestrator(manager, state, overrideConfig({ maxRetries }), wallet);
+        await t.exception(() => orchestrator.send(message), TransactionExpiryMismatchError);
+        const peers = manager.sendSingleMessage.getCalls().map(call => call.args[1]);
+        t.is(peers.length, maxRetries === 0 ? 1 : 2);
+        t.is(new Set(peers).size, peers.length);
+        t.absent(peers.includes(testKeyPair1.publicKey), 'never fall back to the requester');
+        t.ok(manager.remove.notCalled);
+    }
+});
+
+test('ValidatorMessageOrchestrator stops at the HTLC claim deadline even with a current TXV', async t => {
+    const wallet = await createWallet(config);
+    const address = addressToBuffer(wallet.address, config.addressPrefix);
+    const lockId = b4a.alloc(32, 1);
+    const preimage = b4a.alloc(32, 2);
+    const escrow = escrowEntryUtils.init({
+        lockId, lockerAddress: address, claimRecipientAddress: address, refundRecipientAddress: address,
+        amount: bigIntToBuffer(100n), additionalFeeAmount: bigIntToBuffer(0n),
+        hashLock: tracCryptoApi.hash.sha256(preimage), refundEpoch: uint64ToBuffer(20n),
+    }, config.addressPrefix);
+    const entries = new Map([[EntryType.HTLC_ESCROW + lockId.toString('hex'), escrow]]);
+    const state = createState({
+        txEntries: entries, signedEntries: entries, isValidatorAddress: async () => true,
+        getCurrentEpoch: async () => 19n, getCurrentEpochUnsigned: async () => 20n,
+    });
+    const claim = await applyStateMessageFactory(wallet, config)
+        .buildPartialHtlcClaimOperationMessage(wallet.address, DEFAULT_TX_VALIDITY, lockId, preimage);
+    const manager = createValidatorConnectionManager({
+        connectedPeers: [VALIDATOR_KEY, testKeyPair3.publicKey],
+        sendSingleMessage: sinon.stub().resolves(NetworkResultCode.RESULT_CODE_TX_EXPIRED),
+    });
+    const orchestrator = new ValidatorMessageOrchestrator(manager, state, config, wallet);
+    await expectSharedValidatorError(t, () => orchestrator.send(normalizeDecodedPayloadForJson(claim, config)),
+        NetworkResultCode.RESULT_CODE_TX_EXPIRED, 'HTLC claim window has expired.');
+    t.ok(manager.sendSingleMessage.calledOnce);
+    t.ok(manager.remove.notCalled);
 });
 
 test('ValidatorMessageOrchestrator.send treats TX_ALREADY_EXISTS as success when tx is already visible locally', async t => {
