@@ -22,6 +22,7 @@ During the single-indexer phase, progress depends entirely on A.
 | 0.3.x | A runs `/add_indexer <B-address>` and waits for confirmation | A, B | 2 of 2 |
 | 0.3.x | A runs `/add_indexer <C-address>` and checks the restored order and TXV | A, B, C | 2 of 3 |
 | Genesis | A runs `/init_genesis` once. Keep public writes paused through epoch 0 | A, B, C | 2 of 3 |
+| Public build | Compare both checkpoints on A, B and C. Start validators and readers on the public release | A, B, C | 2 of 3 |
 | Resume | Confirm epoch 1, check a fresh transfer and reopen traffic | A, B, C | 2 of 3 |
 
 Slash commands run in the interactive MSB console. Replace address
@@ -48,7 +49,11 @@ and all four nodes confirm a fresh transfer. A reader that missed both
 rotations catches up by fast-forward, retrieves missing HF001 blocks on
 restart and then restarts offline. A separate test keeps all three
 indexers active across HF001 and exercises transfers in the genesis batch
-and the validator queue. Both run under `npm run test:integration`.
+and the validator queue. A third test registers 16 ordinary writers,
+keeps a working validator offline across the removals and the fork, and
+verifies its publication proof and signed transfer after a restart. It
+also checks that a writer with an unconfirmed local ACK stays paused.
+These tests run under `npm run test:integration`.
 
 Additional checks cover writer history, subsequent forks, late joins and
 recovery from an interrupted migration. The standalone rehearsal starts
@@ -90,7 +95,9 @@ you change Autobase.
    transactions settle. Keep replication and acknowledgements (ACKs) running.
 2. Back up each store and its wallet securely using a consistent snapshot or
    a clean shutdown. Preserve each machine's own store, wallet, network ID
-   and bootstrap across releases. Never run two processes on the same store.
+   and bootstrap across releases. Rehearse the restore procedure before
+   maintenance. Corestore can reject a plain directory copy during device
+   verification. Never run two processes on the same store.
 3. Run these checks on A, B and C before the first removal. Record the
    admin identity, the ordered writing keys, their wallet addresses and
    the original TXV. Check that genesis is unset and A can pay the fees
@@ -116,6 +123,31 @@ with membership, so build each operation only after the previous one settles.
 const view = msb.state.base.view.core;
 const length = view.signedLength;
 console.log(length, (await view.treeHash(length)).toString('hex'));
+```
+
+If a legacy transaction is still pending, keep the freeze in place.
+Check connectivity, quorum, the signed view and the original transaction
+hash. When the indexers agree and the pending view has stopped advancing,
+an active indexer can append an empty ACK with `await msb.state.append(null)`.
+Wait for replication before another indexer acknowledges. Verify the
+original signed receipt and balance before continuing. An ACK moves the
+system position, so finish this step before agreeing on the final plan.
+
+Save a source plan for the settled A, B, C state **before** removing C.
+Use the upgrade checkout's helper with the running legacy instance. Repeat
+for A, B before removing B. Retain the final A-only plan from step 3.
+These records identify stores that can return directly. Compare the
+results across the active indexers and keep one agreed plan for each
+pair of system and view keys. Only the final plan is signed and executed.
+An intermediate store may have signed more ACKs after the plan was recorded.
+The public release checks its plan hash and the longer signed system prefix
+against the restored cores. A newer MSB view requires a matching source plan.
+
+```js
+import { createForkPlan } from './scripts/hardfork/legacy.js';
+
+const source = await createForkPlan(msb.state.base, msb.config);
+console.log(JSON.stringify(source, null, 2));
 ```
 
 ## 2. Reduce the legacy set to A
@@ -169,7 +201,7 @@ npm ci
 ```
 
 Check the commit in `scripts/hardfork/source.json` against the tested SHA.
-Keep this exact build and bundled plan for all returning nodes.
+Keep this exact build and bundled plan for the maintenance indexers.
 
 ## 4. Execute HF001 on A and save the checkpoint
 
@@ -208,12 +240,15 @@ The checkpoint must list A alone and preserve the view length N and
 its hash. Autobase rewrites the final system entry at F, so the system
 hash changes.
 
-## 5. Bring the writers back through the bridge
+## 5. Verify the bridge on A, B and C
 
 Keep public traffic paused. Allow replication among the maintenance nodes.
-Reopen B, C and any returning validators on the same bridge with their
-original stores and wallets. They catch up as writers. Do not sign or
-append another fork operation.
+Check that B and C have already processed both removals and agree with
+the plan on the legacy release. Reopen B and C on the same bridge with
+their original stores and wallets. They catch up as writers. Do not sign
+or append another fork operation. Leave ordinary validators and readers
+offline until step 8. A lagging store can fail if it replays the fork
+in the same Autobase update as the missing legacy entries.
 For each returning store, import the bundled plan and call
 `createForkCheckpoint(msb.state.base, plan, S)` with **A's saved S**.
 Compare every field with `checkpoint.json`, including both keys, lengths,
@@ -222,18 +257,9 @@ hashes, bootstrap, admin position and indexer order.
 If any check fails, keep writes paused and preserve the stores and
 artifacts for investigation. Once the results match, set `checkpoint`
 in [HF001.js](../../src/core/hardfork/forks/HF001.js) to the verified
-single-indexer checkpoint and distribute the authenticated 0.3.x release.
+single-indexer checkpoint and distribute the 0.3.x maintenance build
+with `sync: null` to A, B and C.
 Keep that checkpoint unchanged after restoring B and C.
-
-Keep a peer with the signed HF001 data available for returning nodes.
-Use the keys in the authenticated release to determine how to recover a
-store that has fewer than S signed system entries.
-
-- If the store still uses the pre-HF001 keys, finish the bridge procedure.
-- If both the system and MSB view keys already match HF001, start 0.3.x
-  with access to that peer. The node can fetch the remaining ACKs and
-  verify the checkpoint and the existing signed view before resuming.
-- A fresh store can download and verify the checkpoint directly.
 
 A missing checkpoint blocks startup on the canonical mainnet bootstrap.
 Never accept a checkpoint supplied by an arbitrary peer.
@@ -251,7 +277,7 @@ view at N, balances, roles and the single-indexer TXV before any writes.
    the hash. Initializing genesis with A alone would retain A's TXV as
    the previous value throughout epoch 0.
 
-## 7. Initialize genesis and reopen traffic
+## 7. Initialize genesis and publish the synchronization point
 
 On **A**, run `/init_genesis` once with the approved VDF parameters.
 Confirm the signed epoch and TXV on all three nodes. An upgraded RPC
@@ -261,6 +287,73 @@ node can also report `GET /v1/current-epoch?confirmed=true` and `GET /v1/txv`.
 | --- | --- | --- | --- |
 | 0 | Epoch 0 proof hash | Original three-indexer TXV | Paused |
 | 1 | Epoch 1 proof hash | Epoch 0 proof hash | Eligible to resume |
+
+Agree on a signed system length **P** after all three indexers have observed
+the signed genesis state. Use the same P on every machine. The system and
+view keys must belong to the restored indexers and their order must match
+step 1.
+
+```js
+import HF001 from './src/core/hardfork/forks/HF001.js';
+import { createSyncCheckpoint } from './src/core/hardfork/CheckpointVerifier.js';
+
+const point = await createSyncCheckpoint(msb.state.base, HF001.checkpoint, P);
+console.log(JSON.stringify(point, null, 2));
+```
+
+Compare every field of the three results. In the authenticated public
+release, set the network's `sync` in [forks/index.js](../../src/core/hardfork/forks/index.js)
+to the following structure using the agreed records. Keep `HF001.checkpoint`
+unchanged. This step adds no transaction or new fork ID.
+
+```js
+sync: {
+    checkpoint: point,
+    sources: [sourceABC, sourceAB, plan]
+}
+```
+
+## 8. Bring validators and readers online before reopening traffic
+
+Keep providers of both signed prefixes online. Start a returning validator
+with its own store and wallet, then a fresh reader. The public release
+verifies HF001 and P before allowing application writes. A fresh reader or
+an approved older store can advance straight to the restored cores.
+The temporary replication swarm retries discovery every five seconds.
+The configured bootstrap timeout still applies to missing blocks.
+The regular swarm also retries an empty startup lookup every five seconds
+for up to a minute, stopping when it sees a connection.
+
+An unrecognized core pair, a conflicting prefix, an unsigned application
+view, or a writer position missing from the signed destination blocks the
+migration. Preserve the affected store. Compare its history and local
+writer position with the approved records before retrying. Do not delete
+the store, change its writing key or blindly resubmit transactions.
+
+With the default limit of 10 other active writers the admin is ineligible
+to validate ordinary transactions at a count of 10 or more, even when
+those writers are offline. Check `getActiveWriterCount(true)`,
+`isAdminAllowedToValidate()` and each returning writer's
+`allowedToValidate(address)` on `msb.state`. Verify its original writing key,
+signed role, balances and receipts. Submit a transfer from a reader
+through an ordinary validator and verify the validator address on the
+signed receipt. A publication proof alone does not establish finality.
+Check the signed receipt and balance on all three indexers and the reader.
+Restart the validator and check a second transfer.
+
+On a release with a verified fork, an indexer can send an extra Autobase
+ACK if a pending MSB view has seen no progress in the system log for at
+least ten seconds. The next indexer after the current head goes first.
+The others wait an additional five seconds per position in the indexer
+order. A change in the system log restarts the idle timer. Each indexer
+can send at most three extra ACKs for the same stalled signed position.
+These empty entries carry no user transaction. They cannot replace a
+missing quorum. Setting `confirmationStallTimeout` to zero disables the
+confirmation watch, including these ACKs.
+
+Compare the signed epoch and TXV at the same signed view length.
+`getCurrentTxv()` reads the signed state. The validation window from
+`getTxvWindow()` can include a proposal that is still awaiting signatures.
 
 Keep public writes paused until all three nodes confirm epoch 1 and
 agree on the signed state. The original TXV has now expired. Check a
@@ -285,7 +378,8 @@ HF001 also supports keeping all active indexers through the fork. Skip
 the removals, isolation and promotions. Replace the single-indexer check
 in step 3 with a check for the original ordered keys. Compare every plan
 field across indexers and deploy the same bridge to all before A signs.
-Compare checkpoints at the same signed length S.
+Compare checkpoints at the same signed length S. Use just the final
+plan in `sources: [plan]` when the core pair has stayed the same.
 
 ## Prepare subsequent forks
 
@@ -299,7 +393,15 @@ override leaves these definitions unchanged.
 The last fork in the list sets the minimum state required by the release's
 contracts. The fork history determines the signature domain independently
 of package versions. A regular release sets `transition: null`. Only a
-transitional release can execute its bundled plan.
+transitional release can execute its bundled plan. A synchronization
+point belongs to the active fork. When the active fork changes, clear
+`sync` for the maintenance release and generate a new point before
+publishing the next public release. The source plans still describe
+the approved stores from before the first fork.
+
+If membership changes again, rehearse a fresh join and a returning
+validator against the new cores. Capture a new P on the current indexers
+before retiring providers of the published synchronization point.
 
 1. Add a module under `src/core/hardfork/forks/`. For example, use
    `HF002.js` for the successor to HF001.
@@ -317,7 +419,8 @@ transitional release can execute its bundled plan.
    state changes, including epoch publication and indexer membership
    changes. Keep the current indexers connected and agree on a plan. Since
    Autobase rewrites the entry at F, F must exceed the system length
-   in the previous checkpoint. ACKs alone can advance the system far
+   in the latest published synchronization point or fork checkpoint,
+   whichever is later. ACKs alone can advance the system far
    enough. Only HF001 requires genesis to be uninitialized.
 
    ```js

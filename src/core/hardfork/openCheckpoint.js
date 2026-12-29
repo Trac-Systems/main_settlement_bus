@@ -1,8 +1,13 @@
 import b4a from 'b4a';
 import FastForward from 'autobase/lib/fast-forward.js';
 import Hyperswarm from 'hyperswarm';
-import { swarmOptions } from '../network/shared/swarmOptions.js';
-import { verifyForkCheckpoint, verifyViewContinuity } from './CheckpointVerifier.js';
+import { retryStartupDiscovery, swarmOptions } from '../network/shared/swarmOptions.js';
+import {
+    verifyForkCheckpoint,
+    verifyLegacySource,
+    verifyViewContinuity,
+    verifyWriterPosition
+} from './CheckpointVerifier.js';
 
 /**
  * Replicates Corestore data while State is opening. The ordinary MSB network
@@ -15,7 +20,14 @@ export function replicateCheckpoint(store, config) {
     swarm.on('connection', socket => store.replicate(socket));
     swarm.join(config.channel, { client: true, server: false });
 
-    return () => swarm.destroy();
+    // The normal network and its stall guard only start after we disconnect.
+    // The initial lookup can finish before any checkpoint provider announces.
+    const stopDiscovery = retryStartupDiscovery(swarm, config.channel);
+
+    return () => {
+        stopDiscovery();
+        return swarm.destroy();
+    };
 }
 
 /**
@@ -26,9 +38,10 @@ export function replicateCheckpoint(store, config) {
  * @param {import('./CheckpointVerifier.js').ForkCheckpoint} checkpoint
  * @param {number} timeout Bootstrap timeout in milliseconds for each missing block.
  * @param {() => Promise<void>} onVerified Runs local migrations before resuming.
- * @param {import('./CheckpointVerifier.js').ForkCheckpoint|null} pending Earlier checkpoint awaiting ACKs.
+ * @param {import('./CheckpointVerifier.js').ForkCheckpoint[]} [required] Earlier signed boundaries to verify on the new cores.
+ * @param {import('./ForkExecutor.js').ForkPlan|null} [source] Trusted legacy core pair.
  */
-export async function advanceToCheckpoint(base, checkpoint, timeout, onVerified, pending) {
+export async function advanceToCheckpoint(base, checkpoint, timeout, onVerified, required = [], source = null) {
     const readOptions = { timeout };
     const systemKey = b4a.from(checkpoint.system.key, 'hex');
     const system = base.store.get({ key: systemKey, active: true });
@@ -44,11 +57,14 @@ export async function advanceToCheckpoint(base, checkpoint, timeout, onVerified,
         const fastForward = new FastForward(base, systemKey, { verified: false, force: true, timeout });
         await base._runFastForward(fastForward);
 
-        validateFastForwardTarget(base, checkpoint, systemKey);
-        // A reader can miss the final ACKs of HF001 and return after a later fork.
-        if (pending && pending !== checkpoint) await verifyForkCheckpoint(system, view, pending, readOptions);
+        const target = validateFastForwardTarget(base, checkpoint, system, view);
+        for (const prior of required) {
+            await verifyForkCheckpoint(system, view, prior, readOptions);
+        }
         await verifyForkCheckpoint(system, view, checkpoint, readOptions);
+        if (source) await verifyLegacySource(base, system, view, source, readOptions);
         if (base.core.length) await verifyViewContinuity(base.view.core, view, readOptions);
+        await verifyWriterPosition(base.local, system, target.length, readOptions);
     } finally {
         await Promise.all([view.close(), system.close()]);
     }
@@ -56,10 +72,13 @@ export async function advanceToCheckpoint(base, checkpoint, timeout, onVerified,
     await onVerified();
     base.resume();
     await base.update();
+    for (const prior of required) {
+        await verifyForkCheckpoint(base.core, base.view.core, prior, readOptions);
+    }
     await verifyForkCheckpoint(base.core, base.view.core, checkpoint, readOptions);
 }
 
-function validateFastForwardTarget(base, checkpoint, systemKey) {
+function validateFastForwardTarget(base, checkpoint, system, view) {
     const target = base.fastForwardTo;
     // The target also contains Autobase's internal encryption view.
     const msbView = target?.views.find(entry => b4a.toString(entry.key, 'hex') === checkpoint.view.key);
@@ -67,10 +86,13 @@ function validateFastForwardTarget(base, checkpoint, systemKey) {
         !msbView ||
         msbView.length < checkpoint.view.length ||
         msbView.length < base.view.core.length ||
-        !b4a.equals(target.key, systemKey) ||
+        msbView.length > view.signedLength ||
+        !b4a.equals(target.key, system.key) ||
+        target.length > system.signedLength ||
         target.length < checkpoint.system.length ||
         target.length < base.core.length
     ) {
         throw new Error('Unable to fetch hardfork checkpoint.');
     }
+    return target;
 }

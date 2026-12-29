@@ -13,10 +13,15 @@
  * @property {(context: LocalMigration) => Promise<void>} [migrate]
  *
  * @typedef {{fork: Hardfork, plan: import('./ForkExecutor.js').ForkPlan}} ForkTransition
+ * @typedef {object} SyncPoint
+ * @property {import('./CheckpointVerifier.js').ForkCheckpoint} checkpoint Later signed state of the active fork.
+ * @property {import('./ForkExecutor.js').ForkPlan[]} sources Trusted pre-HF001 plans, one per legacy core pair.
+ *
  * @typedef {object} HardforkRelease
  * @property {string} bootstrap
  * @property {number} networkId
  * @property {Hardfork[]} forks Confirmed forks in activation order.
+ * @property {SyncPoint|null} [sync] Optional public startup point after maintenance.
  * @property {ForkTransition|null} [transition] Optional next fork for a transitional build.
  */
 
@@ -44,7 +49,9 @@ export class HardforkRegistry {
 
         this.forks = Object.freeze(forks);
         this.active = forks.at(-1);
-        this.transition = release.transition ? prepareTransition(release, this.active) : null;
+        this.sync = release.sync == null ? null : prepareSyncPoint(release, forks);
+        this.startupCheckpoint = this.sync?.checkpoint ?? this.active.checkpoint;
+        this.transition = release.transition ? prepareTransition(release, this.active, this.startupCheckpoint) : null;
         Object.freeze(this);
     }
 
@@ -73,6 +80,42 @@ export class HardforkRegistry {
     }
 }
 
+function prepareSyncPoint(release, forks) {
+    const active = forks.at(-1);
+    const original = active.checkpoint;
+    const checkpoint = snapshotRecord(release.sync.checkpoint, active, release);
+    if (
+        checkpoint.admin.key !== original.admin.key ||
+        checkpoint.admin.length !== original.admin.length ||
+        checkpoint.system.length <= original.system.length ||
+        !preservesView(original.view, checkpoint.view) ||
+        !Array.isArray(release.sync.sources)
+    ) {
+        throw new Error('Invalid hardfork synchronization point.');
+    }
+
+    // A legacy store must match a pair of keys from the authenticated release.
+    // The last pre-fork system entry is rewritten, so keep its original hash.
+    const first = forks[0];
+    const pairs = new Set();
+    const sources = release.sync.sources.map(record => {
+        const source = snapshotRecord(record, first, release);
+        const pair = source.system.key + '/' + source.view.key;
+        if (
+            pairs.has(pair) ||
+            source.system.key === first.checkpoint.system.key ||
+            source.view.key === first.checkpoint.view.key ||
+            source.system.length >= first.checkpoint.system.length ||
+            !preservesView(source.view, first.checkpoint.view)
+        ) {
+            throw new Error('Invalid pre-fork synchronization source.');
+        }
+        pairs.add(pair);
+        return source;
+    });
+    return Object.freeze({ checkpoint, sources: Object.freeze(sources) });
+}
+
 function prepareConfirmedFork(fork, previousFork, release) {
     validateFork(fork, previousFork);
     if (!fork.checkpoint) {
@@ -87,7 +130,7 @@ function prepareConfirmedFork(fork, previousFork, release) {
     return Object.freeze({ ...fork, checkpoint });
 }
 
-function prepareTransition(release, active) {
+function prepareTransition(release, active, startupCheckpoint) {
     const { fork, plan } = release.transition;
     validateFork(fork, active);
 
@@ -97,8 +140,8 @@ function prepareTransition(release, active) {
         fork.checkpoint ||
         typeof snapshot.admin.address !== 'string' ||
         !snapshot.admin.address ||
-        snapshot.system.length <= active.checkpoint.system.length ||
-        !preservesView(active.checkpoint.view, snapshot.view)
+        snapshot.system.length <= startupCheckpoint.system.length ||
+        !preservesView(startupCheckpoint.view, snapshot.view)
     ) {
         throw new Error('Invalid transitional fork plan.');
     }

@@ -63,11 +63,12 @@ async function loadLegacyBridge(directory, plan, source, env) {
 }
 
 // Replace only the release manifest. Startup and apply use the real manager.
-export function loadRelease(config, forks, transition = null) {
+export function loadRelease(config, forks, transition = null, sync = null) {
     const release = {
         bootstrap: config.bootstrap.toString('hex'),
         networkId: config.networkId,
         forks,
+        sync,
         transition
     };
 

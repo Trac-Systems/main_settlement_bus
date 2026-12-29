@@ -1,6 +1,6 @@
 import ReadyResource from 'ready-resource';
 import Hyperswarm from 'hyperswarm';
-import { swarmOptions } from './shared/swarmOptions.js';
+import { retryStartupDiscovery, swarmOptions } from './shared/swarmOptions.js';
 import w from 'protomux-wakeup';
 import b4a from 'b4a';
 import TransactionPoolService from './services/TransactionPoolService.js';
@@ -27,6 +27,7 @@ const wakeup = new w();
 
 class Network extends ReadyResource {
     #swarm;
+    #stopStartupDiscovery;
     #transactionPoolService;
     #validatorObserverService;
     #validatorConnectionManager;
@@ -186,6 +187,7 @@ class Network extends ReadyResource {
         this.#attachConnectionListener();
 
         this.#swarm.join(this.#config.channel, { server: true, client: true });
+        this.#stopStartupDiscovery = retryStartupDiscovery(this.#swarm, this.#config.channel, { untilConnected: true });
         this.#swarm.flush();
         this.validatorObserverService.start();
 
@@ -195,6 +197,7 @@ class Network extends ReadyResource {
     async _close() {
         this.#logger.info('Network: closing gracefully...');
         this.#closing = true;
+        this.#stopStartupDiscovery?.();
         clearTimeout(this.#membershipRetry);
 
         // MSB closes State and Corestore next, even when a network service fails to stop.

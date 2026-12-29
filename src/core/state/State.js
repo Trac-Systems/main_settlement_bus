@@ -148,7 +148,10 @@ class State extends StateBase {
         this._stateEventQueue.clear(this.getSignedLength());
         this._base.on('update', this._viewUpdateListener);
         await this._listeners()
-        this._confirmationWatch = new ConfirmationWatch(this._base, { timeout: this._config.confirmationStallTimeout });
+        this._confirmationWatch = new ConfirmationWatch(this._base, {
+            timeout: this._config.confirmationStallTimeout,
+            writeQueue: this._hardforkManager.enabled ? this._writeQueue : null
+        });
         this._confirmationWatch.start();
     }
 

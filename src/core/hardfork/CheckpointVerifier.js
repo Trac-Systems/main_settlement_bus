@@ -54,6 +54,47 @@ export async function createForkCheckpoint(base, plan, length) {
     };
 }
 
+/**
+ * Capture the same signed position on every restored indexer. Keep the fork
+ * operation and its original checkpoint as independent verification inputs.
+ *
+ * @param {import('autobase')} base
+ * @param {ForkCheckpoint} checkpoint
+ * @param {number} length Agreed signed system length after maintenance.
+ * @returns {Promise<ForkCheckpoint>}
+ */
+export async function createSyncCheckpoint(base, checkpoint, length) {
+    const system = base.core;
+    const view = base.view.core;
+    if (
+        toHex(base.key) !== checkpoint.bootstrap ||
+        length <= checkpoint.system.length ||
+        length <= (system.manifest.prologue?.length ?? 0)
+    ) {
+        throw new Error('Expected a signed system update after the hardfork.');
+    }
+
+    await verifyForkCheckpoint(system, view, checkpoint);
+    const snapshot = await readSignedCheckpoint(system, view, length, checkpoint.admin);
+    if (
+        snapshot.view.key !== toHex(view.key) ||
+        snapshot.view.length < checkpoint.view.length ||
+        !sameIndexers(snapshot.indexers, base.system.indexers.map(indexer => toHex(indexer.key))) ||
+        base.system.pendingIndexers.length ||
+        system.manifest.signers.length !== snapshot.indexers.length ||
+        view.manifest.signers.length !== snapshot.indexers.length
+    ) {
+        throw new Error('Unsettled synchronization checkpoint.');
+    }
+
+    return {
+        ...checkpoint,
+        system: { key: toHex(system.key), length, hash: snapshot.systemHash },
+        view: snapshot.view,
+        indexers: snapshot.indexers
+    };
+}
+
 // Autobase rewrites the last system block with new view keys and entropy.
 // The MSB view keeps the exact length and hash agreed before the fork.
 function validateForkResult(base, plan, length) {
@@ -99,6 +140,50 @@ export async function verifyViewContinuity(local, target, { timeout = READ_TIMEO
 }
 
 /**
+ * The fork rewrites the very last system entry, so use the recorded hash at
+ * the boundary. Intermediate indexer sets can sign more ACKs after a plan
+ * is recorded. In that case verify both the plan and the longer signed prefix.
+ */
+export async function verifyLegacySource(base, system, view, source, options) {
+    const length = base.core.signedLength;
+    if (!length || base.view.core.length > source.view.length) {
+        throw new Error('Legacy store is outside the approved synchronization source.');
+    }
+
+    if (length > source.system.length) {
+        const plannedHash = await readSignedPrefixHash(base.core, source.system.length, options);
+        if (plannedHash !== source.system.hash) throw new Error('Divergent pre-fork history.');
+    }
+
+    const localHash = await readSignedPrefixHash(base.core, length, options);
+    const expectedHash = length === source.system.length
+        ? source.system.hash
+        : await readSignedPrefixHash(system, length, options);
+    const viewHash = await readSignedPrefixHash(view, source.view.length, options);
+    if (localHash !== expectedHash || viewHash !== source.view.hash) {
+        throw new Error('Divergent pre-fork history.');
+    }
+}
+
+/**
+ * Fast-forward clears Autobase's pending update list. Only migrate a writer
+ * whose entire local feed is already included at the signed destination.
+ */
+export async function verifyWriterPosition(local, system, length, options) {
+    if (!local.length) return;
+    const snapshot = new SystemView(system.session(options), { checkout: length });
+    try {
+        await snapshot.ready();
+        const member = await snapshot.get(local.key, options);
+        if (!member || member.isRemoved || member.length !== local.length) {
+            throw new Error('Cannot migrate an unconfirmed or inactive local writer.');
+        }
+    } finally {
+        await snapshot.close();
+    }
+}
+
+/**
  * Probe the complete checkpoint, including the Hyperbee path to the admin.
  * Only unavailable blocks can be recovered by connecting to peers.
  */
@@ -126,6 +211,11 @@ export async function verifyForkCheckpoint(system, view, checkpoint, options) {
     if (toHex(system.key) !== key) {
         const coversCheckpoint = system.manifest.prologue?.length >= length;
         if (!coversCheckpoint) throw new Error('Wrong hardfork system key.');
+        if (toHex(view.key) !== checkpoint.view.key && !(view.manifest.prologue?.length >= checkpoint.view.length)) {
+            throw new Error('Wrong hardfork view key.');
+        }
+    } else if (toHex(view.key) !== checkpoint.view.key) {
+        throw new Error('Hardfork checkpoint mismatch.');
     }
 
     const snapshot = await readSignedCheckpoint(system, view, length, checkpoint.admin, options);

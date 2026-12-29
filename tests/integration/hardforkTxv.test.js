@@ -8,6 +8,8 @@ import Corestore from 'corestore';
 import { createForkPlan } from '../../scripts/hardfork/legacy.js';
 import { findLegacyCommit, root } from '../../scripts/hardfork/legacySource.mjs';
 import { ForkExecutor } from '../../src/core/hardfork/ForkExecutor.js';
+import { createSyncCheckpoint } from '../../src/core/hardfork/CheckpointVerifier.js';
+import { ConfirmationWatch } from '../../src/core/state/ConfirmationWatch.js';
 import HF001 from '../../src/core/hardfork/forks/HF001.js';
 import { encodeApplyOperation, safeDecodeApplyOperation } from '../../src/codecs/apply/applyOperationCodec.js';
 import { applyStateMessageFactory } from '../../src/messages/state/applyStateMessageFactory.js';
@@ -46,9 +48,9 @@ test('HF001 | builder requires an explicit local source and an HF001 plan', asyn
     t.absent(existsSync(output), 'invalid input leaves no partial release');
 });
 
-async function setupNetwork(t) {
+async function setupNetwork(t, count = 4) {
     const peers = [];
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < count; i++) {
         peers.push({ store: new Corestore(await t.tmp()), wallet: await createWallet() });
     }
     const [adminBootstrap, first, second, validator] = peers;
@@ -74,7 +76,7 @@ async function setupNetwork(t) {
         await Promise.all(peers.map(peer => peer.store.close()));
     }, { force: true });
 
-    async function open(State, participants = peers) {
+    async function open(State, participants = peers, returning = []) {
         await close();
         online = participants;
         for (const peer of online) {
@@ -83,6 +85,11 @@ async function setupNetwork(t) {
             // Drive acknowledgements explicitly so the fork plan stays fixed across restarts.
             peer.base._ackInterval = 0;
             peer.base._ackThreshold = 0;
+            if (returning.includes(peer)) {
+                const manager = peer.state._hardforkManager;
+                const initialize = manager.initialize.bind(manager);
+                manager.initialize = base => initialize(base, () => replicate([adminBootstrap.store, peer.store]));
+            }
         }
         await Promise.all(online.map(peer => peer.state.ready()));
         bases = online.map(peer => peer.base);
@@ -107,8 +114,8 @@ async function setupNetwork(t) {
     return { peers, adminBootstrap, indexers, validator, config, open, append, confirm };
 }
 
-async function initializeLegacyNetwork(network, legacy, sender, recipient) {
-    const { peers, adminBootstrap: admin, indexers, config, append, confirm } = network;
+async function initializeLegacyNetwork(network, legacy, sender, recipient, offline = []) {
+    const { peers, adminBootstrap: admin, indexers, validator, config, append, confirm } = network;
     const factory = wallet => legacy.applyStateMessageFactory(wallet, config);
     const submit = operation => append(admin, legacy.safeEncodeApplyOperation(operation));
     const address = admin.wallet.address;
@@ -116,20 +123,22 @@ async function initializeLegacyNetwork(network, legacy, sender, recipient) {
     const txv = await admin.state.getIndexerSequenceState();
     await submit(await factory(admin.wallet).buildCompleteAddAdminMessage(address, admin.base.local.key, txv));
 
-    const writers = peers.slice(1);
+    const writers = peers.slice(1).map(peer => ({ wallet: peer.wallet, key: peer.base.local.key })).concat(offline);
     for (const wallet of [...writers.map(peer => peer.wallet), sender, recipient]) {
         await submit(await factory(admin.wallet).buildCompleteBalanceInitializationMessage(
             address, wallet.address, $TNK(100n), txv
         ));
     }
-    for (const { wallet, base } of writers) {
+    for (const { wallet, key } of writers) {
         await submit(await factory(admin.wallet).buildCompleteAppendWhitelistMessage(address, wallet.address, txv));
         const { address: requester, rao } = await factory(wallet).buildPartialAddWriterMessage(
-            wallet.address, base.local.key, txv, 'buffer'
+            wallet.address, key, txv, 'buffer'
         );
-        await submit(await factory(admin.wallet).buildCompleteAddWriterMessage(
+        const signer = await admin.state.isAdminAllowedToValidate() ? admin : validator;
+        const operation = await factory(signer.wallet).buildCompleteAddWriterMessage(
             requester, rao.tx, rao.txv, rao.iw, rao.in, rao.is
-        ));
+        );
+        await append(signer, legacy.safeEncodeApplyOperation(operation));
     }
     for (const peer of indexers.slice(1)) {
         await submit(await factory(admin.wallet).buildCompleteAddIndexerMessage(
@@ -139,8 +148,8 @@ async function initializeLegacyNetwork(network, legacy, sender, recipient) {
     }
 }
 
-async function upgrade(t, legacy, network, { adminOnly = false } = {}) {
-    const { peers, adminBootstrap: admin, config, open, append, confirm } = network;
+async function upgrade(t, legacy, network, { adminOnly = false, peers = network.peers } = {}) {
+    const { adminBootstrap: admin, config, open, append, confirm } = network;
     const participants = adminOnly ? [admin] : peers;
     if (adminOnly) await open(legacy.LegacyState, participants);
     const plan = await createForkPlan(admin.base, config);
@@ -165,14 +174,14 @@ async function upgrade(t, legacy, network, { adminOnly = false } = {}) {
     if (adminOnly) {
         t.ok(peers.slice(1).every(peer => peer.state.closed), 'only the admin was online through checkpoint creation');
         // Returning writers catch up on the same bridge before any 0.3.x operations.
-        await open(BridgeState);
+        await open(BridgeState, peers);
     }
     for (const peer of peers) {
         t.alike(await createForkCheckpoint(peer.base, plan, length), checkpoint, 'peers agree on HF001');
     }
     const State = await loadRelease(config, [{ ...HF001, checkpoint }]);
-    await open(State);
-    return State;
+    await open(State, peers);
+    return { State, checkpoint };
 }
 
 function transferRequest(partial, encode) {
@@ -330,7 +339,7 @@ test('HF001 | 3 → 1 → 3 indexers restore the original TXV after an isolated 
 
     const adminTxv = await admin.state.getIndexerSequenceState();
     t.absent(adminTxv.equals(originalTxv), 'changing membership changes pre-genesis TXV');
-    const State = await upgrade(t, legacy, network, { adminOnly: true });
+    const { State } = await upgrade(t, legacy, network, { adminOnly: true });
     await assertMembership(t, network, keys.slice(0, 1));
     await assertWindow(t, network, null, adminTxv, null);
     const checkRestart = await prepareOfflineReader(t, network, State);
@@ -371,6 +380,132 @@ test('HF001 | 3 → 1 → 3 indexers restore the original TXV after an isolated 
         t.alike(await signedHashes(base), hashes, 'signed system and view agree after reopening');
     }
     await checkRestart();
+});
+
+test('HF001 | an offline validator returns directly after 3 → 1 → 3 with 16 registered validators', async t => {
+    const legacy = await loadLegacyRelease(await t.tmp());
+    const network = await setupNetwork(t, 5);
+    const { adminBootstrap: admin, validator, indexers, peers, config, open, append, confirm } = network;
+    const pending = peers.at(-1);
+    const returning = [...indexers, validator];
+    const sender = await createWallet();
+    const recipient = await createWallet();
+    // Eligibility depends on registered writers even if only one comes back online.
+    const offline = [];
+    for (let i = 0; i < 14; i++) {
+        const store = new Corestore(await t.tmp());
+        try {
+            offline.push({ wallet: await createWallet(), key: await Autobase.getLocalKey(store) });
+        } finally {
+            await store.close();
+        }
+    }
+
+    await open(legacy.LegacyState);
+    await initializeLegacyNetwork(network, legacy, sender, recipient, offline);
+    await confirm();
+    t.is(await admin.state.getActiveWriterCount(true), 16);
+    t.absent(await admin.state.isAdminAllowedToValidate());
+    const writingKey = validator.base.local.key;
+    const source = await createForkPlan(admin.base, config);
+    // Indexers may sign more ACKs between recording a source and shutting down.
+    await confirm();
+    t.ok(validator.base.core.signedLength > source.system.length);
+    t.is(validator.base.view.core.length, source.view.length);
+    // An isolated ACK changes the writer feed without changing the MSB view.
+    await open(legacy.LegacyState, [pending]);
+    const priorLength = pending.base.local.length;
+    await pending.base.append(null);
+    t.is(pending.base.local.length, priorLength + 1);
+    await open(legacy.LegacyState, indexers);
+    const legacyMessages = legacy.applyStateMessageFactory(admin.wallet, config);
+    for (const peer of indexers.slice(1).reverse()) {
+        const operation = await legacyMessages.buildCompleteRemoveIndexerMessage(
+            admin.wallet.address, peer.wallet.address, await admin.state.getIndexerSequenceState()
+        );
+        await append(admin, legacy.safeEncodeApplyOperation(operation));
+        await confirm();
+    }
+
+    const { checkpoint } = await upgrade(t, legacy, network, { adminOnly: true, peers: indexers });
+    const messages = applyStateMessageFactory(admin.wallet, config);
+    for (const peer of indexers.slice(1)) {
+        const operation = await messages.buildCompleteAddIndexerMessage(
+            admin.wallet.address, peer.wallet.address, await admin.state.getCurrentTxv()
+        );
+        await append(admin, encodeApplyOperation(operation));
+        await confirm();
+    }
+    await append(admin, await buildSetGenesisEpochPayload(network, genesisOptions));
+    await confirm();
+    const length = admin.base.signedLength;
+    const point = await createSyncCheckpoint(admin.base, checkpoint, length);
+    for (const { base } of indexers) t.alike(await createSyncCheckpoint(base, checkpoint, length), point);
+    t.alike(point.indexers, source.indexers);
+    t.not(point.system.key, checkpoint.system.key);
+
+    const release = sources => loadRelease(config, [{ ...HF001, checkpoint }], null, { checkpoint: point, sources });
+    const wrongSource = { ...source, view: { ...source.view, hash: '00'.repeat(32) } };
+    const rejected = await release([wrongSource]);
+    await t.exception(() => open(rejected, returning, [validator]), /Divergent pre-fork history/);
+    t.ok(validator.base.paused, 'rejected history leaves apply paused');
+
+    const wrongSystem = { ...source, system: { ...source.system, hash: '00'.repeat(32) } };
+    const wrongPlan = await release([wrongSystem]);
+    await t.exception(() => open(wrongPlan, returning, [validator]), /Divergent pre-fork history/);
+    t.ok(validator.base.paused, 'the plan is still checked when later ACKs are present');
+
+    const State = await release([source]);
+    await t.exception(() => open(State, [...indexers, pending], [pending]), /unconfirmed or inactive local writer/);
+    t.ok(pending.base.paused, 'unconfirmed writer remains paused');
+    await open(State, returning, [validator]);
+    t.alike(validator.base.local.key, writingKey);
+    t.alike(validator.base.core.key, admin.base.core.key);
+    t.alike(validator.base.view.core.key, admin.base.view.core.key);
+    t.is(await validator.state.getActiveWriterCount(true), 16);
+    t.absent(await admin.state.isAdminAllowedToValidate());
+    t.absent(await validator.state.isValidatorAddress(admin.wallet.address));
+    t.ok(await validator.state.allowedToValidate(validator.wallet.address));
+    t.ok(await admin.state.isValidatorAddress(validator.wallet.address));
+
+    const request = transferRequest(await applyStateMessageFactory(sender, config).buildPartialTransferOperationMessage(
+        sender.address, recipient.address, $TNK(1n), await validator.state.getCurrentTxv(), 'buffer'
+    ), encodeApplyOperation);
+    const transfer = await completeTransfer(t, validator, config, request);
+    const commits = new TransactionCommitService(config);
+    t.teardown(() => commits.close(), { force: true });
+    const pool = new TransactionPoolService(validator.state, validator.wallet.address, commits, config);
+    const published = commits.registerPendingCommit(request.hash);
+    pool.addTransaction(request.hash, transfer);
+    await pool.worker(() => {});
+    t.ok((await published).proof?.length, 'returning validator produces a publication proof');
+
+    // The fixture disables Autobase's ACK timer. Drive only the MSB watches,
+    // without another user transaction or an epoch proposal.
+    let now = 0;
+    const watches = indexers.map(peer => new ConfirmationWatch(peer.base, {
+        timeout: 120_000,
+        writeQueue: peer.state._writeQueue,
+        now: () => now
+    }));
+    const bases = returning.map(peer => peer.base);
+    await sync(bases);
+    t.absent(await validator.state.getSigned(request.hash), 'publication alone does not confirm the transfer');
+    for (let round = 0; round < 40; round++) {
+        await Promise.all(watches.map(watch => watch.check()));
+        await sync(bases);
+        if (await validator.state.getSigned(request.hash)) break;
+        now += 2_500;
+    }
+    t.alike(await validator.state.getSigned(request.hash), transfer);
+    t.is(await validator.state.getCurrentEpoch(), 0n);
+
+    await open(State, returning);
+    const hashes = await signedHashes(admin.base);
+    for (const { state, base } of returning) {
+        t.alike(await state.getSigned(request.hash), transfer);
+        t.alike(await signedHashes(base), hashes);
+    }
 });
 
 test('HF001 | transfers signed before the upgrade survive genesis and expire at epoch 1', async t => {

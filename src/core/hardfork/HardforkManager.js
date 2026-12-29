@@ -50,12 +50,13 @@ export class HardforkManager {
 
         const local = this.#registry.atSignedLength(base.core.signedLength)?.checkpoint;
         const pending = !local && base.core.length > 0 ? this.#registry.forks[0].checkpoint : null;
-        if (pending && !matchesForkKeys(base, pending)) {
-            throw new Error('Unrecognized pre-fork store. Run the transitional release first.');
+        const source = pending && this.#registry.sync?.sources.find(plan => matchesForkKeys(base, plan));
+        if (pending && !source && !matchesForkKeys(base, pending)) {
+            throw new Error('Unrecognized pre-fork store. Check the approved legacy sources for this release.');
         }
 
         try {
-            await this.#openCheckpoint(base, local, pending, connect);
+            await this.#openCheckpoint(base, local, pending, source, connect);
             base.fastForwardEnabled = true;
         } catch (error) {
             this.#verified = false;
@@ -64,8 +65,9 @@ export class HardforkManager {
         }
     }
 
-    async #openCheckpoint(base, local, pending, connect) {
+    async #openCheckpoint(base, local, pending, source, connect) {
         const { checkpoint } = this.#registry.active;
+        const target = this.#registry.startupCheckpoint;
         const timeout = this.#config.bootstrapTimeout;
         const onVerified = async () => {
             await this.#migrateLocal(base.local);
@@ -74,19 +76,27 @@ export class HardforkManager {
 
         let disconnect;
         try {
-            if (local && !(await verifyLocalCheckpoint(base.core, base.view.core, local))) {
-                disconnect = await connect();
-                await verifyForkCheckpoint(base.core, base.view.core, local, { timeout });
+            const current = base.core.signedLength >= target.system.length;
+            const localChecks = local ? [local] : [];
+            if (current && target !== local) localChecks.push(target);
+            for (const pin of localChecks) {
+                if (await verifyLocalCheckpoint(base.core, base.view.core, pin)) continue;
+                disconnect ??= await connect();
+                await verifyForkCheckpoint(base.core, base.view.core, pin, { timeout });
             }
 
-            if (local === checkpoint) {
+            if (current) {
                 await onVerified();
                 base.resume();
                 return;
             }
 
             disconnect ??= await connect();
-            await advanceToCheckpoint(base, checkpoint, timeout, onVerified, pending);
+            // A later synchronization point must also prove the actual fork.
+            const required = [];
+            if (pending && pending !== checkpoint) required.push(pending);
+            if (checkpoint !== target) required.push(checkpoint);
+            await advanceToCheckpoint(base, target, timeout, onVerified, required, source);
         } finally {
             await disconnect?.();
         }
@@ -115,7 +125,8 @@ export class HardforkManager {
     assertApplicable(view, host) {
         if (!this.enabled) return;
 
-        const { id, checkpoint } = this.#registry.active;
+        const { id } = this.#registry.active;
+        const checkpoint = this.#registry.startupCheckpoint;
         if (
             this.#verified &&
             view.core.length >= checkpoint.view.length &&

@@ -5,7 +5,11 @@ import b4a from 'b4a';
 import { createWallet, defaultOpenHyperbeeView, deriveIndexerSequenceState, sync } from '../helpers/autobaseTestHelpers.js';
 import { config, overrideConfig } from '../helpers/config.js';
 import { createForkPlan, legacyForkHandler, signForkPlan } from '../../scripts/hardfork/legacy.js';
-import { createForkCheckpoint, verifyForkCheckpoint } from '../../src/core/hardfork/CheckpointVerifier.js';
+import {
+    createForkCheckpoint,
+    createSyncCheckpoint,
+    verifyForkCheckpoint
+} from '../../src/core/hardfork/CheckpointVerifier.js';
 import { HardforkManager } from '../../src/core/hardfork/HardforkManager.js';
 import { ForkExecutor } from '../../src/core/hardfork/ForkExecutor.js';
 import adminEntry from '../../src/core/state/utils/adminEntry.js';
@@ -364,6 +368,52 @@ test('HF001 | A store on the rotated system can fetch the remaining signed ACKs'
         await verifyForkCheckpoint(reader.core, reader.view.core, later);
     });
     t.is(network.replayed, 0, 'catch-up never replayed pre-fork operations');
+});
+
+test('HF001 | both signed boundaries must verify before migration, including on restart', async t => {
+    const network = await setupForkNetwork(t);
+    const { admin, nodes, withReader } = network;
+    const { checkpoint } = await runFirstFork(t, network);
+    await t.exception(() => createSyncCheckpoint(admin, checkpoint, checkpoint.system.length), /signed system update/);
+    await admin.append(b4a.from('after'));
+    await sync(nodes);
+    await confirm(nodes, 3);
+    const point = await createSyncCheckpoint(admin, checkpoint, admin.signedLength);
+    const readerConfig = overrideConfig({ bootstrap: admin.key, bootstrapTimeout: 5_000 });
+    const path = await t.tmp();
+    let migrations = 0;
+    const manager = (original, target) => new HardforkManager(readerConfig, [{
+        bootstrap: original.bootstrap,
+        networkId: original.networkId,
+        forks: [{ id: 1, previousFork: null, name: 'first', checkpoint: original, migrate: async () => { migrations++; } }],
+        sync: { checkpoint: target, sources: [] }
+    }]);
+    const corrupt = pin => ({ ...pin, system: { ...pin.system, hash: '00'.repeat(32) } });
+    const invalid = [manager(corrupt(checkpoint), point), manager(checkpoint, corrupt(point))];
+    for (const release of invalid) {
+        await withReader(path, async (reader, attach) => {
+            await t.exception(() => release.initialize(reader, attach), /checkpoint mismatch/);
+            t.ok(reader.paused);
+            t.is(reader.view.core.length, 0);
+            t.is(migrations, 0);
+        });
+    }
+
+    await withReader(path, async (reader, attach) => {
+        await manager(checkpoint, point).initialize(reader, attach);
+        t.is(migrations, 1);
+        t.alike(await reader.view.core.treeHash(point.view.length), await admin.view.core.treeHash(point.view.length));
+    });
+    const offline = () => t.fail('both checkpoints should be present locally');
+    for (const release of invalid) {
+        await withReader(path, async reader => {
+            await t.exception(() => release.initialize(reader, offline), /checkpoint mismatch/);
+            t.ok(reader.paused);
+        });
+    }
+    await withReader(path, reader => manager(checkpoint, point).initialize(reader, offline));
+    t.is(migrations, 1);
+    t.is(network.replayed, 0);
 });
 
 test('HF001 | verification waits for a missing view block within bootstrapTimeout', async t => {

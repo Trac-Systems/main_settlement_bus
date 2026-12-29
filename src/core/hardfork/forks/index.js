@@ -11,6 +11,8 @@ export const releases = [
     {
         ...getNetworkIdentity(ENV.MAINNET),
         forks: [HF001],
+        // Set after the restored indexers agree on a signed post-genesis state.
+        sync: null,
         transition: null
     }
 ];
