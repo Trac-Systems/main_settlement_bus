@@ -5,6 +5,7 @@ import Network from '../../../../src/core/network/Network.js';
 import { VDF_INTERRUPTED, VDFVerifier } from '../../../../src/core/consensus/services/VDFVerifier.js';
 import { overrideConfig } from '../../../helpers/config.js';
 import { setupMsbAdmin } from '../../../helpers/setupApplyTests.js';
+import { trackVdfProcesses } from '../../../helpers/vdf.js';
 import { testKeyPair1 } from '../../../fixtures/apply.fixtures.js';
 import { createConsensusNetwork, VDF_DIFFICULTY, VDF_DISCRIMINANT_BITS, waitFor } from '../helpers/consensusNetwork.js';
 import { assertSignedEpoch } from '../helpers/epochAssertions.js';
@@ -35,6 +36,42 @@ function stubNetwork(t, closeBus) {
     }, { force: true, order: -1 });
     return { open, close };
 }
+
+test('MSB cancels an active verifier while the network is still starting', async t => {
+    const msb = new MainSettlementBus(overrideConfig({
+        storesDirectory: await t.tmp(), enableRoleRequester: false, enableWallet: false
+    }));
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const { open, close } = stubNetwork(t, () => {
+        resume.resolve();
+        return msb.close();
+    });
+    open.callsFake(() => {
+        entered.resolve();
+        return resume.promise;
+    });
+    const opening = msb.ready();
+    await entered.promise;
+    const children = await trackVdfProcesses(t);
+    const verifier = new VDFVerifier({
+        workerUrl: new URL('../../../fixtures/vdf-verifier-process.js', import.meta.url),
+        timeoutMs: 1000
+    });
+    msb.state._vdfVerifier = verifier;
+    const result = verifier.verify(Buffer.from('hang'), 100, Buffer.alloc(260), 1024).catch(error => error);
+    await waitFor('active verifier', () => children().length > 0);
+    const closing = msb.close();
+    const failure = await result;
+    resume.resolve();
+    await Promise.all([opening, closing]);
+
+    t.is(failure.message, 'VDF verifier closed', 'shutdown cancels the worker before network readiness');
+    t.is(children().length, 1, 'no retries after shutdown');
+    t.ok(children()[0].stdout.destroyed);
+    t.is(msb.replicationStatus().stall, null, 'the replication guard never started');
+    t.ok(msb.state.closed && close.calledOnce);
+});
 
 async function openReplica(t, source) {
     const msb = new MainSettlementBus(overrideConfig({

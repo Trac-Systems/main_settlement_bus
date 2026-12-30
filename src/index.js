@@ -118,6 +118,7 @@ export class MainSettlementBus extends ReadyResource {
         }
 
         const adminEntry = await this.#state.getAdminEntry();
+        if (this.closing) return;
         await this.#setUpRoleAutomatically(adminEntry);
 
         console.log(`isIndexer: ${this.#state.isIndexer()}`);
@@ -134,9 +135,10 @@ export class MainSettlementBus extends ReadyResource {
         this.#state = new State(this.#store, this.#wallet, this.#config);
         this.#state.base.on?.('interrupt', this.#onInterrupt);
         await this.#state.ready();
-        if (this.#reopenRequested) return;
+        if (this.closing || this.#reopenRequested) return;
         this.#network = new Network(this.#state, this.#store, this.#config, this.#wallet);
         await this.#network.ready();
+        if (this.closing || this.#reopenRequested) return;
 
         console.log(hypercoreStallfixLine('MSB', this.#state.base.core));
         this.#replicationGuard = new ReplicationStallGuard(this.#state.base, () => this.#network?.swarm ?? null, {
@@ -179,6 +181,19 @@ export class MainSettlementBus extends ReadyResource {
         } finally {
             this.#servicesOpening = null;
         }
+    }
+
+    close() {
+        if (this.closing) return this.closing;
+        const closing = super.close();
+        // ready-resource waits for initial startup before _close(), which in turn
+        // waits for recovery. Cancel now so neither wait depends on a stalled verifier.
+        if (this.#store && (!this.opened || this.#servicesOpening)) {
+            this.#state?.closeVdfVerifiers?.().catch(error => {
+                console.error('Failed to cancel VDF verification during shutdown', error);
+            });
+        }
+        return closing;
     }
 
     async _close() {

@@ -428,6 +428,44 @@ if (isBareRuntime) {
         t.is(loaded.network, network, 'no network starts for a failed state');
     });
 
+    for (const phase of ['initial', 'replacement']) {
+        test(`MSB cancels pending verification during ${phase} startup before waiting for readiness`, async t => {
+            const entered = Promise.withResolvers();
+            const gate = Promise.withResolvers();
+            let starts = 0;
+            const loaded = await loadMainSettlementBus({
+                stateOverrides: {
+                    async ready() {
+                        starts++;
+                        if (phase === 'replacement' && starts === 1) return;
+                        this.closeVdfVerifiers = sinon.stub().callsFake(async () => { gate.resolve(); });
+                        entered.resolve(this);
+                        await gate.promise;
+                    }
+                }
+            });
+            const msb = new loaded.MainSettlementBus(buildConfig());
+            const opening = msb.ready();
+            if (phase === 'replacement') {
+                await opening;
+                msb.state.base.emit('interrupt', VDF_INTERRUPTED);
+            }
+            const pending = await entered.promise;
+            const previousNetwork = loaded.network;
+            const closing = msb.close();
+            t.is(msb.close(), closing, 'repeated close shares the same shutdown');
+            await new Promise(resolve => setImmediate(resolve));
+            const cancelledBeforeReady = pending.closeVdfVerifiers.called;
+            gate.resolve(); // keep a regression from hanging the suite
+            await Promise.all([opening, closing]);
+            t.ok(cancelledBeforeReady, 'verification was cancelled without waiting for ready()');
+            t.is(loaded.network, previousNetwork, 'shutdown prevents a new network from starting');
+            t.absent(pending.getAdminEntry.called, 'no role setup starts during shutdown');
+            t.ok(pending.close.calledOnce && loaded.store.close.calledOnce);
+            t.is(pending.base.listenerCount('interrupt'), 0);
+        });
+    }
+
     test('MainSettlementBus ignores unrelated interrupts and gives shutdown priority over recovery', async t => {
         const loaded = await loadMainSettlementBus();
         const msb = new loaded.MainSettlementBus(buildConfig());
