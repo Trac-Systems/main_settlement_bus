@@ -356,6 +356,36 @@ test('V1EpochProofProposalRequest checks the signed epoch again after verificati
         ConsensusResultCode.EPOCH_INVALID);
 });
 
+test('V1EpochProofProposalRequest checks both indexer roles again after verification', async t => {
+    keepBareAliveForVdf(t);
+    const wallet = await createWallet();
+    const payload = await buildProofProposalPayload(wallet);
+    for (const role of ['isIndexerAddress', 'isIndexer']) {
+        const state = createState();
+        state.verifyProposalVdf = async () => {
+            state[role] = () => false;
+            return true;
+        };
+        const validator = new V1EpochProofProposalRequest(config, state);
+        await assertProtocolError(t, () => validator.validate(payload, {remotePublicKey: wallet.publicKey}),
+            ConsensusResultCode.INDEXER_ROLE_INVALID);
+    }
+});
+
+test('V1EpochProofProposalRequest can verify the same proposal after a local verifier failure', async t => {
+    keepBareAliveForVdf(t);
+    const wallet = await createWallet();
+    const payload = await buildProofProposalPayload(wallet);
+    const state = createState();
+    const verify = state.verifyProposalVdf;
+    const validator = new V1EpochProofProposalRequest(config, state);
+    const validate = () => validator.validate(payload, {remotePublicKey: wallet.publicKey});
+    state.verifyProposalVdf = async () => { throw new Error('VDF verification queue full'); };
+    await assertProtocolError(t, validate, ConsensusResultCode.UNEXPECTED_ERROR);
+    state.verifyProposalVdf = verify;
+    t.is(await validate(), true, 'the validator can approve the same proposal without a restart');
+});
+
 test('V1EpochProofProposalRequest treats a missing verifier result as a local error', async t => {
     const wallet = await createWallet();
     const payload = await buildProofProposalPayload(wallet);
