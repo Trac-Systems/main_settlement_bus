@@ -4,6 +4,7 @@ async function runConsensusModuleTests() {
     test.pause();
     await import('./services/stateMachine/stateMachine.test.js');
     await import('./services/VDFService.test.js');
+    await import('./services/VDFVerifier.test.js');
     await import('./services/VDFProgressWatchdog.test.js');
     await import('./services/epochCoordinatorService/epochCoordinatorService.test.js');
     await import('./epochAppenderSelection/epochAppenderSelector.test.js');

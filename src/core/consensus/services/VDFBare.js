@@ -9,7 +9,7 @@ let bareBinaryPathPromise = null;
  *
  * @returns {Promise<string>} Absolute executable path.
  */
-async function resolveBareBinaryPath() {
+export async function resolveBareBinaryPath() {
     if (!bareBinaryPathPromise) {
         bareBinaryPathPromise = (async () => {
             const { fileURLToPath } = await import('bare-url');
@@ -27,9 +27,21 @@ async function resolveBareBinaryPath() {
             await fs.promises.chmod(binaryPath, 0o755);
 
             return binaryPath;
-        })();
+        })().catch(error => {
+            // A transient filesystem error must not poison future attempts.
+            bareBinaryPathPromise = null;
+            throw error;
+        });
     }
     return bareBinaryPathPromise;
+}
+
+// A standalone Bare process cannot load the parent application's pear:// URLs.
+export function resolveBareWorkerUrl(url) {
+    if (globalThis.Pear && url.protocol === 'pear:') {
+        return new URL(`.${url.pathname}`, `file://${globalThis.Pear.config.dir}/`);
+    }
+    return url;
 }
 
 /**
@@ -266,26 +278,6 @@ export class VDFBare extends VDFService {
 
     /** Creates the worker port used by VDFService. */
     async _open() {
-        this._setPort(new SubprocessPort(this.#resolveWorkerFileUrl()));
-    }
-
-    /**
-     * Returns the worker file URL that Bare or Pear can open.
-     *
-     * @returns {string}
-     */
-    #resolveWorkerFileUrl() {
-        // Pear's `pear://dev/` module protocol isn't registered inside a freshly
-        // spawned subprocess, so a pear:// reference (e.g. import.meta.url under
-        // `pear run`) fails with UNKNOWN_PROTOCOL there. Pear.config.dir is the
-        // real on-disk path this app runs from (trac-msb is always run via a
-        // local directory link, not a seeded pear:// app), so build a plain
-        // file:// URL from it instead, preserving the selected worker's path.
-        // An injected file:// URL already works as-is, including under Pear.
-        if (typeof globalThis.Pear !== 'undefined' && this.#workerURL.protocol === 'pear:') {
-            const applicationDirectory = globalThis.Pear.config.dir;
-            return new URL(`.${this.#workerURL.pathname}`, `file://${applicationDirectory}/`).href;
-        }
-        return this.#workerURL.href;
+        this._setPort(new SubprocessPort(resolveBareWorkerUrl(this.#workerURL).href));
     }
 }

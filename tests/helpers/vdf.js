@@ -1,3 +1,13 @@
+import sinon from 'sinon';
+
+export async function trackVdfProcesses(t) {
+    const {ChildProcess} = typeof globalThis.Bare === 'undefined'
+        ? await import('node:child_process') : await import('bare-subprocess');
+    const watch = sinon.spy(ChildProcess.prototype, 'once');
+    t.teardown(() => watch.restore());
+    return () => watch.getCalls().filter(call => call.args[0] === 'exit').map(call => call.thisValue);
+}
+
 // Bare does not track Emscripten's asynchronous WASM initialization as an
 // active handle. Keep Brittle alive even when this test loads VDF first.
 export function keepBareAliveForVdf(t) {
