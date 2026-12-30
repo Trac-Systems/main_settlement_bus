@@ -1,7 +1,7 @@
 import b4a from 'b4a';
 import { CONSENSUS_CONFIG_INDEX_SIZE, ConsensusVersion, CustomEventType, EntryType, EPOCH_BYTE_LENGTH, HASH_BYTE_LENGTH } from '../../../../utils/constants.js';
 import tracCryptoApi from 'trac-crypto-api';
-import { verifyWesolowski } from '@tracsystems/trac-vdf';
+import { VDF_INTERRUPTED } from '../../../consensus/services/VDFVerifier.js';
 import { safeDecodeConsensusConfig, safeDecodeEpochProofV1, safeEncodeEpochProofV1, safeEncodeEpochRecord } from '../../../../codecs/apply/applyOperationCodec.js';
 import { createMessage, incrementBuffer, isBufferValid, NULL_BUFFER, safeReadUint32BE, safeReadUint8, safeToUIntString, uint16ToBuffer } from '../../../../utils/buffer.js';
 import { safeDecodeProofProposal, safeDecodeProofProposalApproval } from '../../../../codecs/consensus/v1/consensusV1OperationCodec.js';
@@ -189,20 +189,24 @@ export const handleApplySetEpochOperation = baseState => class extends baseState
             return this._failApply(approvalErrorMessage);
         }
 
-        let vdfProofVerified = false;
+        let vdfProofVerified;
         try {
-            vdfProofVerified = await verifyWesolowski(
+            vdfProofVerified = await this._vdfVerifier.verify(
                 challengeData,
                 difficulty.readUInt32BE(0),
                 proofProposal.proof,
                 discriminantBitSize.readUInt16BE(0)
             );
         } catch (error) {
-            console.error(error);
+            if (!this.closing) console.error('SET_EPOCH verification unavailable', error);
         }
-        if (!vdfProofVerified) {
+        if (vdfProofVerified === false) {
             return this._failApply("VDF proof is invalid.");
         }
+        // A verifier exception leaves the result undefined. With false handled above,
+        // any result other than true means we have no verdict. Interrupt before
+        // flushing the batch or penalizing the writer for a local failure.
+        if (vdfProofVerified !== true) return base.interrupt(VDF_INTERRUPTED);
 
         const encodedEpochProof = safeEncodeEpochProofV1(epochProof);
         if (encodedEpochProof.length === 0) {
