@@ -200,19 +200,19 @@ export async function createConsensusNetwork(t, {
 
     const proposer = nodes[0];
     async function appendAdmin(build) {
-        const validity = await proposer.state.getIndexerSequenceState();
+        const validity = await proposer.state.getCurrentTxv();
         const factory = applyStateMessageFactory(proposer.wallet, proposer.config);
         await proposer.state.append(encodeApplyOperation(await build(factory, validity)));
     }
 
-    async function waitForIndexerChange(node, promoted) {
+    async function waitForIndexerChange(node, promoted, participants = nodes) {
         const expectedKeys = nodes.filter(peer => peer === node ? promoted : peer.promoted)
             .map(peer => peer.state.writingKey.toString('hex')).sort().join(',');
         const matches = indexers => indexers.map(({ key }) => key.toString('hex')).sort().join(',') === expectedKeys;
         const change = promoted ? 'promotion' : 'removal';
-        await waitForReplication(`indexer ${node.id} ${change} signed on all nodes`, async () => {
-            if (node.state.isIndexer() !== promoted) return false;
-            for (const { state } of nodes) {
+        await waitForReplication(`indexer ${node.id} ${change} signed on participating nodes`, async () => {
+            if (participants.includes(node) && node.state.isIndexer() !== promoted) return false;
+            for (const { state } of participants) {
                 if (!matches(await state.getIndexersEntry())) return false;
                 if ((await state.getNodeEntry(node.wallet.address))?.isIndexer !== promoted) return false;
 
@@ -227,23 +227,23 @@ export async function createConsensusNetwork(t, {
                 }
             }
             return true;
-        });
+        }, participants);
         node.promoted = promoted;
     }
 
-    async function addIndexer(node) {
+    async function addIndexer(node, participants = nodes) {
         if (node.promoted) throw new Error(`Node ${node.id} is already an indexer`);
         await appendAdmin((factory, validity) => factory.buildCompleteAddIndexerMessage(
             proposer.wallet.address, node.wallet.address, validity
         ));
-        await waitForIndexerChange(node, true);
+        await waitForIndexerChange(node, true, participants);
     }
 
-    async function removeIndexer(node) {
+    async function removeIndexer(node, participants = nodes) {
         await appendAdmin((factory, validity) => factory.buildCompleteRemoveIndexerMessage(
             proposer.wallet.address, node.wallet.address, validity
         ));
-        await waitForIndexerChange(node, false);
+        await waitForIndexerChange(node, false, participants);
     }
 
     await appendAdmin((factory, validity) => factory.buildCompleteAddAdminMessage(
@@ -265,7 +265,7 @@ export async function createConsensusNetwork(t, {
         await waitForReplication(`writer ${node.id} whitelisted`, async () =>
             Boolean(await node.state.getSigned(node.wallet.address))
         );
-        const validity = await proposer.state.getIndexerSequenceState();
+        const validity = await proposer.state.getCurrentTxv();
         const partial = await applyStateMessageFactory(node.wallet, node.config).buildPartialAddWriterMessage(
             node.wallet.address, node.state.writingKey.toString('hex'), validity.toString('hex'), 'json'
         );

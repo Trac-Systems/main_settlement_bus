@@ -1,7 +1,11 @@
 import b4a from 'b4a';
-import { CONSENSUS_CONFIG_SCHEMA_VERSION_BYTE_LENGTH, ConsensusVersion, EntryType, LICENSE_BYTE_LENGTH, UINT32_MAX, VDF_PROOF_BYTE_LENGTHS } from '../../../utils/constants.js';
+import {
+    CONSENSUS_CONFIG_SCHEMA_VERSION_BYTE_LENGTH, ConsensusVersion, EntryType, EPOCH_BYTE_LENGTH,
+    HASH_BYTE_LENGTH, LICENSE_BYTE_LENGTH, OperationType, UINT32_MAX, VDF_PROOF_BYTE_LENGTHS
+} from '../../../utils/constants.js';
 import tracCryptoApi from 'trac-crypto-api';
 import { deepCopyBuffer, isBufferValid, isZeroBuffer, NULL_BUFFER, safeReadUint8, safeWriteUInt32BE } from '../../../utils/buffer.js';
+import { safeDecodeApplyOperation } from '../../../codecs/apply/applyOperationCodec.js';
 import { safeDecodeVdfConfig } from '../../../codecs/consensus/v1/vdfConfigCodec.js';
 import addressUtils from '../utils/address.js';
 import adminEntryUtils from '../utils/adminEntry.js';
@@ -11,6 +15,16 @@ import lengthEntryUtils from '../utils/lengthEntry.js';
 import { BALANCE_FEE, BALANCE_TO_STAKE, BALANCE_ZERO, toBalance, toTerm } from '../utils/balance.js';
 import { Status } from '../utils/transaction.js';
 import { ChangeType, putChange } from './ApplyChanges.js';
+
+/** @typedef {ReturnType<typeof sharedApply>} SharedApplyBase */
+
+/**
+ * @typedef {object} TxvBatch
+ * @property {number} version
+ * @property {(key: string) => Promise<{seq: number, value: Buffer}|null>} get
+ * @property {(seq: number) => Promise<{key: string, value: Buffer}|null>} getBySeq
+ * @typedef {{system: {indexers: Array<{key: Buffer}>}}} TxvBase
+ */
 
 /**
  * @typedef {object} PreparedOperation
@@ -77,17 +91,100 @@ export const sharedApply = baseState => class extends baseState {
         return deepCopyBuffer(entry?.value)
     }
 
+    /**
+     * @param {Buffer} txv
+     * @param {TxvBatch} batch
+     * @param {TxvBase} base
+     * @returns {Promise<PreparedOperation|null>} Failure or null when the TXV is accepted.
+     */
+    async _validateTxvApply(txv, batch, base) {
+        const window = await this._getTxvWindowApply(batch, base);
+        if (window === null) return this._failApply("Invalid transaction validity state.");
+
+        if (isBufferValid(txv, HASH_BYTE_LENGTH)) {
+            if (b4a.equals(txv, window.current)) return null;
+            if (window.previous !== null && b4a.equals(txv, window.previous)) return null;
+        }
+        return this._failApply("Transaction was not executed.");
+    }
+
+    /**
+     * Read the batch on each operation so earlier writes in the same batch take effect.
+     * Invalid entries return null. Failed storage reads propagate to Autobase.
+     *
+     * @param {TxvBatch} batch
+     * @param {TxvBase} base
+     * @returns {Promise<{current: Buffer, previous: Buffer|null}|null>}
+     */
+    async _getTxvWindowApply(batch, base) {
+        const currentEpoch = await batch.get(EntryType.EPOCH_CURRENT);
+        if (!currentEpoch) {
+            const current = await this._getIndexerSequenceStateApply(base);
+            if (current === null) return null;
+            return { current, previous: null };
+        }
+
+        if (!isBufferValid(currentEpoch.value, EPOCH_BYTE_LENGTH)) return null;
+        const epoch = b4a.from(currentEpoch.value).readBigUInt64BE(0);
+        const current = await this._getEpochProofHashApply(epoch, batch);
+        if (current === null) return null;
+
+        const previous = epoch === 0n
+            ? await this._getPreGenesisTxvApply(batch)
+            : await this._getEpochProofHashApply(epoch - 1n, batch);
+        if (previous === null) return null;
+        return { current, previous };
+    }
+
+    /** @param {TxvBase} base */
     async _getIndexerSequenceStateApply(base) {
         try {
-            const buf = [];
-            for (const indexer of Object.values(base.system.indexers)) {
-                buf.push(indexer.key);
-            }
-            return await tracCryptoApi.hash.blake3Safe(b4a.concat(buf));
+            const indexers = base.system.indexers;
+            if (!indexers) return null;
+
+            const writingKeys = Object.values(indexers).map(indexer => indexer.key);
+            const hash = await tracCryptoApi.hash.blake3Safe(b4a.concat(writingKeys));
+            return isBufferValid(hash, HASH_BYTE_LENGTH) ? hash : null;
         } catch (error) {
             console.error(error);
             return null;
         }
+    }
+
+    /**
+     * @param {bigint} epoch
+     * @param {TxvBatch} batch
+     */
+    async _getEpochProofHashApply(epoch, batch) {
+        const entry = await batch.get(EntryType.EPOCH + epoch.toString());
+        if (!entry || !isBufferValid(entry.value, HASH_BYTE_LENGTH)) return null;
+        return entry.value;
+    }
+
+    /**
+     * Epoch zero accepts the TXV from the genesis receipt, even after membership changes.
+     * SET_GENESIS_EPOCH writes its receipt immediately after config 0.
+     *
+     * @param {TxvBatch} batch
+     */
+    async _getPreGenesisTxvApply(batch) {
+        const genesisConfig = await batch.get(EntryType.CONSENSUS_CONFIG_RECORD + '0');
+        if (!genesisConfig || !Number.isSafeInteger(genesisConfig.seq) || genesisConfig.seq + 1 >= batch.version) {
+            return null;
+        }
+
+        const receipt = await batch.getBySeq(genesisConfig.seq + 1);
+        if (!receipt) return null;
+        const operation = safeDecodeApplyOperation(receipt.value);
+        if (
+            operation?.type !== OperationType.SET_GENESIS_EPOCH ||
+            !isBufferValid(operation.cco?.txv, HASH_BYTE_LENGTH) ||
+            !isBufferValid(operation.cco.tx, HASH_BYTE_LENGTH) ||
+            receipt.key !== operation.cco.tx.toString('hex')
+        ) {
+            return null;
+        }
+        return operation.cco.txv;
     }
 
     async _isWriterKeyInIndexerListApply(wk, base) {
@@ -146,15 +243,6 @@ export const sharedApply = baseState => class extends baseState {
         } else {
             return b4a.equals(initialization, safeWriteUInt32BE(0))
         }
-    }
-
-    async _updateWritersIndex(batch) {
-        const count = await this._getEntryApply(EntryType.WRITERS_LENGTH, batch);
-        if (count !== null && !isBufferValid(count, 4)) return null;
-
-        const length = count === null ? 0 : lengthEntryUtils.decodeBE(count);
-        if (length === UINT32_MAX) return null;
-        return { length, incrementedLength: lengthEntryUtils.incrementBE(length) };
     }
 
     _safeLogApply(operationType = "Common", errorMessage, writingKey = null) {

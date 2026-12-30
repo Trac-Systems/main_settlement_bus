@@ -14,6 +14,7 @@ import {
     BALANCE_MIGRATION_SLEEP_INTERVAL,
     WHITELIST_FILEPATH,
     WHITELIST_MIGRATION_DIR,
+    NetworkResultCode,
     OperationType,
     EntryType,
     HTLC_LOCK_ID_BYTE_LENGTH,
@@ -30,7 +31,7 @@ import {
 } from "./utils/normalizers.js";
 import { operationToPayload } from "./utils/applyOperations.js";
 import PartialHtlcValidator from "./core/network/protocols/validators/shared/validators/PartialHtlcValidator.js";
-import { V1ProtocolError } from "./core/network/protocols/validators/v1/V1ProtocolError.js";
+import { getResultCode, V1ProtocolError } from "./core/network/protocols/validators/v1/V1ProtocolError.js";
 import * as escrowEntryUtils from "./core/state/utils/escrowEntry.js";
 import fileUtils from './utils/fileUtils.js';
 import migrationUtils from './utils/migrationUtils.js';
@@ -91,10 +92,22 @@ export class MainSettlementBus extends ReadyResource {
     }
 
     async _open() {
-        this.#state = new State(this.#store, this.#wallet, this.#config);
-        this.#network = new Network(this.#state, this.#store, this.#config, this.#wallet);
+        try {
+            await this.#initialize();
+        } catch (error) {
+            // ready-resource skips _close() when _open() rejects.
+            await this.#closeResources().catch(closeError => {
+                console.error('Failed to clean up after MSB startup:', closeError);
+            });
+            throw error;
+        }
+    }
 
+    async #initialize() {
+        this.#state = new State(this.#store, this.#wallet, this.#config);
         await this.#state.ready();
+
+        this.#network = new Network(this.#state, this.#store, this.#config, this.#wallet);
         await this.#network.ready();
 
         console.log(hypercoreStallfixLine('MSB', this.#state.base.core));
@@ -123,21 +136,23 @@ export class MainSettlementBus extends ReadyResource {
 
     async _close() {
         console.log("Closing everything gracefully... This may take a moment.");
+        await this.#closeResources();
+    }
 
+    async #closeResources() {
         this.#replicationGuard?.stop();
-        await this.#network.close();
-
-        await sleep(100);
-
-        await this.#state.close();
-
-        await sleep(100);
-
-        if (this.#store !== null) {
-            await this.#store.close();
+        let failure;
+        // Release the store even if an earlier component fails to close.
+        for (const resource of [this.#network, this.#state, this.#store]) {
+            if (!resource) continue;
+            try {
+                await resource.close();
+                await sleep(100);
+            } catch (error) {
+                failure ??= error;
+            }
         }
-
-        await sleep(100);
+        if (failure) throw failure;
     }
 
     /**
@@ -244,8 +259,9 @@ export class MainSettlementBus extends ReadyResource {
             normalizedPayload = normalizeTransactionOperation(payload, this.#config);
             try {
                 await this.validateTransaction(normalizedPayload);
-            } catch {
-                // We swap exceptions to keep compatibility
+            } catch (error) {
+                if (getResultCode(error) === NetworkResultCode.RESULT_CODE_TX_EXPIRED) throw error;
+                // Preserve the existing RPC response for other TX validation errors.
                 throw new ValidationError("Invalid transaction payload.");
             }
             hash = b4a.toString(normalizedPayload.txo.tx, "hex");
@@ -350,7 +366,7 @@ export class MainSettlementBus extends ReadyResource {
     }
 
     async getTxv() {
-        const txv = await this.#state.getIndexerSequenceState();
+        const txv = await this.#state.getCurrentTxv();
         return txv.toString("hex");
     }
 
@@ -364,11 +380,11 @@ export class MainSettlementBus extends ReadyResource {
 
     async verifyDag() {
         try {
+            const activeWriters = await this.#state.getActiveWriterCount();
             let dagView = await this.#state.base.view.core.treeHash();
             let lengthdagView = this.#state.base.view.core.length;
             let dagSystem = await this.#state.base.system.core.treeHash();
             let lengthdagSystem = this.#state.base.system.core.length;
-            const wl = await this.#state.getWriterLength();
 
             console.log("---------- node & network stats ----------");
             console.log("wallet.publicKey:", this.#wallet?.publicKey?.toString("hex") ?? "unset");
@@ -384,7 +400,7 @@ export class MainSettlementBus extends ReadyResource {
             console.log("discoveryKey:", this.#state.base.discoveryKey ? b4a.toString(this.#state.base.discoveryKey, "hex") : "unset");
             console.log(`VIEW Dag: ${dagView ? dagView.toString("hex") : "unset"} (length: ${lengthdagView || 0})`);
             console.log(`SYSTEM Dag: ${dagSystem ? dagSystem.toString("hex") : "unset"} (length: ${lengthdagSystem || 0})`);
-            console.log("Total Registered Writers:", wl !== null ? wl : 0);
+            console.log("Active Writers (including admin, excluding other indexers):", activeWriters);
             console.log("---------- flags ----------");
             console.log(`isIndexer: ${this.#state?.isIndexer?.() ?? "unset"}`);
             console.log(`isWriter: ${this.#state?.isWritable?.() ?? "unset"}`);
@@ -572,7 +588,7 @@ export class MainSettlementBus extends ReadyResource {
             );
         }
 
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
         const adminRecoveryMessage = await applyStateMessageFactory(this.#wallet, this.#config)
             .buildPartialAdminRecoveryMessage(
                 this.#wallet.address,
@@ -637,7 +653,7 @@ export class MainSettlementBus extends ReadyResource {
                     await fileUtils.createWhitelistEntryFile([], migrationNumber, WHITELIST_MIGRATION_DIR);
                 }
 
-                const txv = await this.#state.getIndexerSequenceState();
+                const txv = await this.#state.getCurrentTxv();
                 const message = await applyStateMessageFactory(this.#wallet, this.#config)
                     .buildCompleteAppendWhitelistMessage(this.#wallet.address, address, txv);
                 const receipt = {
@@ -726,7 +742,7 @@ export class MainSettlementBus extends ReadyResource {
                 throw new Error(`Cannot add writer role - insufficient balance. Required: ${bigIntToDecimalString(requiredBalance)}, Available: ${bigIntToDecimalString(nodeBalance)}`);
             }
 
-            const txValidity = await this.#state.getIndexerSequenceState();
+            const txValidity = await this.#state.getCurrentTxv();
 
             const assembledMessage = await applyStateMessageFactory(this.#wallet, this.#config)
                 .buildPartialAddWriterMessage(
@@ -761,7 +777,7 @@ export class MainSettlementBus extends ReadyResource {
             throw new Error(`Cannot remove writer role - insufficient balance. Required: ${bigIntToDecimalString(requiredBalance)}, Available: ${bigIntToDecimalString(nodeBalance)}`);
         }
 
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
         const assembledMessage = await applyStateMessageFactory(this.#wallet, this.#config)
             .buildPartialRemoveWriterMessage(
                 this.#wallet.address,
@@ -835,7 +851,7 @@ export class MainSettlementBus extends ReadyResource {
                     `Can not request indexer role for: ${addressToUpdate} - node is not whitelisted, not a writer or already an indexer.`
                 );
             }
-            const txValidity = await this.#state.getIndexerSequenceState();
+            const txValidity = await this.#state.getCurrentTxv();
 
             const assembledAddIndexerMessage = await applyStateMessageFactory(this.#wallet, this.#config)
                 .buildCompleteAddIndexerMessage(
@@ -856,7 +872,7 @@ export class MainSettlementBus extends ReadyResource {
                     `Can not remove indexer role for: ${addressToUpdate} - node is not an indexer or address is not in indexers list.`
                 );
             }
-            const txValidity = await this.#state.getIndexerSequenceState();
+            const txValidity = await this.#state.getCurrentTxv();
             const assembledRemoveIndexerMessage = await applyStateMessageFactory(this.#wallet, this.#config)
                 .buildCompleteRemoveIndexerMessage(
                     this.#wallet.address,
@@ -903,7 +919,7 @@ export class MainSettlementBus extends ReadyResource {
                 `Can not ban writer with address: ${addressToBan} - node is not whitelisted or is an indexer.`
             );
         }
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
         const assembledBanValidatorMessage = await applyStateMessageFactory(this.#wallet, this.#config)
             .buildCompleteBanWriterMessage(
                 this.#wallet.address,
@@ -983,7 +999,7 @@ export class MainSettlementBus extends ReadyResource {
             throw new Error(`Insufficient balance to cover deployment fee. Required: ${bigIntToDecimalString(feeBigInt)}, Available: ${bigIntToDecimalString(senderBalance)}`);
         }
 
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
 
         const payload = await applyStateMessageFactory(this.#wallet, this.#config)
             .buildPartialBootstrapDeploymentMessage(
@@ -1053,7 +1069,7 @@ export class MainSettlementBus extends ReadyResource {
             throw new Error("Insufficient balance for transfer + fee");
         }
 
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
         const payload = await applyStateMessageFactory(this.#wallet, this.#config)
             .buildPartialTransferOperationMessage(
                 this.#wallet.address,
@@ -1129,7 +1145,7 @@ export class MainSettlementBus extends ReadyResource {
         const migrationNumber = await fileUtils.getNextMigrationNumber();
         await fileUtils.createMigrationEntryFile(addressBalancePair, migrationNumber);
 
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
 
         let messages = [];
 
@@ -1210,7 +1226,7 @@ export class MainSettlementBus extends ReadyResource {
         if (!this.#state.writingKey) {
             throw new Error("Can not initialize an admin - writing key is not initialized.");
         }
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
 
 
         const payload = await applyStateMessageFactory(this.#wallet, this.#config)
@@ -1250,7 +1266,7 @@ export class MainSettlementBus extends ReadyResource {
 
         const encodedConsensusConfig = this.#validateAndEncodeConsensusConfig(consensusConfig);
 
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
         const payload = await applyStateMessageFactory(this.#wallet, this.#config)
             .buildCompleteSetGenesisEpochMessage(
                 this.#wallet.address,
@@ -1280,7 +1296,7 @@ export class MainSettlementBus extends ReadyResource {
 
         const encodedConsensusConfig = this.#validateAndEncodeConsensusConfig(consensusConfig);
 
-        const txValidity = await this.#state.getIndexerSequenceState();
+        const txValidity = await this.#state.getCurrentTxv();
         const payload = await applyStateMessageFactory(this.#wallet, this.#config)
             .buildCompleteSetConsensusConfigMessage(
                 this.#wallet.address,

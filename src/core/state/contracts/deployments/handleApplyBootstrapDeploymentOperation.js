@@ -9,6 +9,7 @@ import { PERCENT_75, toBalance } from '../../utils/balance.js';
 import deploymentEntryUtils from '../../utils/deploymentEntry.js';
 import { putChange } from '../ApplyChanges.js';
 
+/** @param {import('../SharedApply.js').SharedApplyBase} baseState */
 export const handleApplyBootstrapDeploymentOperation = baseState => class extends baseState {
 
     /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
@@ -111,14 +112,8 @@ export const handleApplyBootstrapDeploymentOperation = baseState => class extend
         }
 
         // verify tx validity - prevent deferred execution attack
-        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
-        if (indexersSequenceState === null) {
-            return this._failApply("Indexer sequence state is invalid.");
-        }
-
-        if (!b4a.equals(op.bdo.txv, indexersSequenceState)) {
-            return this._failApply("Transaction was not executed.");
-        }
+        const txvFailure = await this._validateTxvApply(op.bdo.txv, batch, base);
+        if (txvFailure) return txvFailure;
 
         const validatorEntryBuffer = await this._getEntryApply(validatorAddressString, batch);
 

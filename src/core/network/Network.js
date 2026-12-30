@@ -1,5 +1,6 @@
 import ReadyResource from 'ready-resource';
 import Hyperswarm from 'hyperswarm';
+import { retryStartupDiscovery, swarmOptions } from './shared/swarmOptions.js';
 import w from 'protomux-wakeup';
 import b4a from 'b4a';
 import TransactionPoolService from './services/TransactionPoolService.js';
@@ -26,6 +27,7 @@ const wakeup = new w();
 
 class Network extends ReadyResource {
     #swarm;
+    #stopStartupDiscovery;
     #transactionPoolService;
     #validatorObserverService;
     #validatorConnectionManager;
@@ -107,7 +109,19 @@ class Network extends ReadyResource {
     }
 
     async _open() {
-        this.#logger.info('Network initialization...');        
+        try {
+            await this.#initialize();
+        } catch (error) {
+            // A failed ready() skips the normal close hook, even when MSB calls close().
+            await this._close().catch(closeError => {
+                this.#logger.error(`Network startup cleanup failed: ${closeError.message}`);
+            });
+            throw error;
+        }
+    }
+
+    async #initialize() {
+        this.#logger.info('Network initialization...');
 
         this.#assertCanReplicate();
         const { wallet: wrappedWallet, keyPair } = await this.#getOrGenerateWallet();
@@ -127,16 +141,7 @@ class Network extends ReadyResource {
         this.#assertCanReplicate();
         this.transactionPoolService.start();
 
-        this.#swarm = new Hyperswarm({
-            keyPair,
-            bootstrap: this.#config.dhtBootstrap,
-            maxPeers: this.#config.maxPeers,
-            maxParallel: this.#config.maxParallel,
-            maxServerConnections: this.#config.maxServerConnections,
-            maxClientConnections: this.#config.maxClientConnections,
-            randomPunchInterval: this.#config.randomPunchInterval,
-            deferRandomPunch: this.#config.deferRandomPunch
-        });
+        this.#swarm = new Hyperswarm({ keyPair, ...swarmOptions(this.#config) });
 
         this.#rateLimiter = new TransactionRateLimiterService(this.#swarm, this.#config);
         this.#validatorMessages = new ValidatorMessages(
@@ -182,6 +187,7 @@ class Network extends ReadyResource {
         this.#attachConnectionListener();
 
         this.#swarm.join(this.#config.channel, { server: true, client: true });
+        this.#stopStartupDiscovery = retryStartupDiscovery(this.#swarm, this.#config.channel, { untilConnected: true });
         this.#swarm.flush();
         this.validatorObserverService.start();
 
@@ -191,26 +197,42 @@ class Network extends ReadyResource {
     async _close() {
         this.#logger.info('Network: closing gracefully...');
         this.#closing = true;
-        this.#detachStateListeners();
+        this.#stopStartupDiscovery?.();
         clearTimeout(this.#membershipRetry);
-        await this.#epochCoordinatorService.close();
-        await this.#epochAppenderSelector.close();
-        await this.transactionPoolService.stop();
-        await sleep(100);
-        await this.#validatorObserverService.stop();
 
-        this.cleanupPendingConnections();
-        this.#validatorPendingRequestService.close();
-        this.#transactionCommitService.close();
-        this.#indexerPendingRequestService.close();
-        await this.#indexerConnectionManager.close();
-        await this.#validatorConnectionManager.close()
+        // MSB closes State and Corestore next, even when a network service fails to stop.
+        let failure;
+        const attempt = async step => {
+            try {
+                await step();
+            } catch (error) {
+                failure ??= error;
+            }
+        };
+
+        await attempt(() => this.#detachStateListeners());
+        await attempt(() => this.#epochCoordinatorService?.close());
+        await attempt(() => this.#epochAppenderSelector?.close());
+        await attempt(() => this.transactionPoolService.stop());
+        await sleep(100);
+        await attempt(() => this.#validatorObserverService.stop());
+
+        await attempt(() => this.cleanupPendingConnections());
+        await attempt(() => this.#validatorPendingRequestService.close());
+        await attempt(() => this.#transactionCommitService.close());
+        await attempt(() => this.#indexerPendingRequestService.close());
+        await attempt(() => this.#indexerConnectionManager?.close());
+        await attempt(() => this.#validatorConnectionManager?.close());
+
         const swarm = this.#swarm;
         if (swarm) {
-            swarm.removeAllListeners('connection');
-            await swarm.destroy();
-            if (this.#swarm === swarm) this.#swarm = null;
+            await attempt(() => swarm.removeAllListeners('connection'));
+            await attempt(async () => {
+                await swarm.destroy();
+                if (this.#swarm === swarm) this.#swarm = null;
+            });
         }
+        if (failure) throw failure;
     }
 
     #handleConsensusSessionClosed(connection) {

@@ -42,9 +42,7 @@ import { BALANCE_FEE, toBalance } from '../../utils/balance.js';
  * @typedef {{ tx: Buffer, txv: Buffer, ia: Buffer, in: Buffer, is: Buffer }} AdminControl
  */
 
-/**
- * @param {ReturnType<typeof import('../SharedApply.js').sharedApply>} baseState
- */
+/** @param {import('../SharedApply.js').SharedApplyBase} baseState */
 export const handleApplyAppendWhitelistOperation = baseState => class extends baseState {
 
     /**
@@ -142,14 +140,8 @@ export const handleApplyAppendWhitelistOperation = baseState => class extends ba
         const hashHexString = op.aco.tx.toString('hex');
 
         // verify tx validity - prevent deferred execution attack
-        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
-        if (indexersSequenceState === null) {
-            return this._failApply("Indexer sequence state is invalid.");
-        }
-
-        if (!b4a.equals(op.aco.txv, indexersSequenceState)) {
-            return this._failApply("Transaction was not executed.");
-        }
+        const txvFailure = await this._validateTxvApply(op.aco.txv, batch, base);
+        if (txvFailure) return txvFailure;
 
         // Check if the operation has already been applied
         const opEntry = await this._getEntryApply(hashHexString, batch);

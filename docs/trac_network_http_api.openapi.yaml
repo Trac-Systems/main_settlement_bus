@@ -201,7 +201,16 @@ paths:
     get:
       tags: [Network]
       summary: Get current TXV
-      description: Returns the current transaction validity hash (`txv`) as hex.
+      description: |
+        Returns the current 32-byte transaction validity hash (`txv`) as hex.
+        Before genesis only the current indexer sequence hash is valid.
+        While genesis is pending, the node returns the indexer hash only if
+        the local TXV window still accepts it. Once genesis is signed, the
+        current TXV is the latest signed epoch proof hash.
+        Epoch zero also accepts the legacy TXV used by SET_GENESIS_EPOCH.
+        Later epochs also accept the preceding epoch proof hash.
+        Indexer changes after genesis leave both values unchanged.
+        Sign new transactions with the current value.
       responses:
         "200":
           description: TXV returned successfully.
@@ -213,6 +222,17 @@ paths:
                 txv: 54f57c8d3c4fb3e653201aa9a040e3f673e80c939a95f0a477b18fe51dbfd186
         "500":
           $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: |
+            The indexer set changed while genesis was pending and the new hash
+            is outside the local TXV window. Retry this request after synchronization
+            before signing a transaction.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: TXV is temporarily unavailable. Retry after synchronization.
 
   /v1/fee:
     get:
@@ -310,7 +330,7 @@ paths:
                   unsignedLength: 122
                   tx: 6641baabac7e4815815876f90a7529f230a3d996209561803c1e05789b06c300
         "400":
-          description: Invalid request payload.
+          description: Invalid request payload or expired transaction.
           content:
             application/json:
               schema:
@@ -325,6 +345,9 @@ paths:
                 invalidJson:
                   value:
                     error: Invalid JSON payload.
+                expired:
+                  value:
+                    error: Transaction has expired.
         "429":
           description: Broadcast retry limit reached.
           content:
@@ -346,6 +369,8 @@ paths:
                 streamError:
                   value:
                     error: Request stream failed during body transfer.
+        "503":
+          $ref: "#/components/responses/TransactionExpiryMismatch"
 
   /v1/htlc:
     post:
@@ -376,6 +401,8 @@ paths:
           $ref: "#/components/responses/BroadcastFailed"
         "500":
           $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/TransactionExpiryMismatch"
 
   /v1/htlc/{id}:
     get:
@@ -438,6 +465,8 @@ paths:
           $ref: "#/components/responses/BroadcastFailed"
         "500":
           $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/TransactionExpiryMismatch"
 
   /v1/htlc/{id}/refund:
     post:
@@ -470,6 +499,8 @@ paths:
           $ref: "#/components/responses/BroadcastFailed"
         "500":
           $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/TransactionExpiryMismatch"
 
   /v1/tx-hashes/{start_confirmed_length}/{end_confirmed_length}:
     get:
@@ -871,6 +902,18 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
+    TransactionExpiryMismatch:
+      description: |
+        A validator reported that the transaction expired, but the RPC node still
+        considers it valid. The RPC node ran out of retries or eligible validators.
+        Wait for synchronization, then retry the same signed transaction if it is
+        still valid. If the RPC node confirms expiry, it returns HTTP 400.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error: RPC and validator disagree on transaction expiry. Retry after synchronization.
     InternalServerError:
       description: Internal server error.
       content:

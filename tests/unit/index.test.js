@@ -1,10 +1,15 @@
 import { test } from 'brittle';
 import sinon from 'sinon';
+import Corestore from 'corestore';
 import EventEmitter from 'bare-events';
 import b4a from 'b4a';
 import tracCryptoApi from 'trac-crypto-api';
 import { WalletProvider } from 'trac-wallet';
-import { OperationType } from '../../src/utils/constants.js';
+import { NetworkResultCode, OperationType } from '../../src/utils/constants.js';
+import { handleBroadcastTransaction } from '../../rpc/handlers.js';
+import { applyStateMessageFactory } from '../../src/messages/state/applyStateMessageFactory.js';
+import { $TNK } from '../../src/core/state/utils/balance.js';
+import ValidatorMessageOrchestrator from '../../src/core/network/services/ValidatorMessageOrchestrator.js';
 import { ValidationError } from '../../src/utils/errors.js';
 import {
     encodeConsensusConfig,
@@ -14,12 +19,12 @@ import { decodeVdfConfig } from '../../src/codecs/consensus/v1/vdfConfigCodec.js
 import { addressToBuffer } from '../../src/core/state/utils/address.js';
 import { createMessage } from '../../src/utils/buffer.js';
 import { overrideConfig } from '../helpers/config.js';
-import { testKeyPair1 } from '../fixtures/apply.fixtures.js';
+import { testKeyPair1, testKeyPair2 } from '../fixtures/apply.fixtures.js';
 import { errorMessageIncludes } from '../helpers/regexHelper.js';
 
 const isBareRuntime = typeof globalThis.Bare !== 'undefined';
 
-async function loadMainSettlementBus({ files = {} } = {}) {
+async function loadMainSettlementBus({ files = {}, stateOverrides = {} } = {}) {
     const { default: esmock } = await import('esmock');
     let stateInstance = null;
     let networkInstance = null;
@@ -51,12 +56,13 @@ async function loadMainSettlementBus({ files = {} } = {}) {
                     discriminantBitSize: 2048,
                 }
             });
-            this.getIndexerSequenceState = sinon.stub().resolves(b4a.from('11'.repeat(32), 'hex'));
+            this.getCurrentTxv = sinon.stub().resolves(b4a.from('11'.repeat(32), 'hex'));
             this.append = sinon.stub().resolves();
             this.isWritable = sinon.stub().returns(false);
             this.isIndexer = sinon.stub().returns(false);
             this.getUnsignedLength = sinon.stub().returns(0);
             this.getSignedLength = sinon.stub().returns(0);
+            Object.assign(this, stateOverrides);
             stateInstance = this;
         }
     }
@@ -209,7 +215,7 @@ if (isBareRuntime) {
         t.alike(files.appendWhitelistAddress.args.map(([address]) => address), [first, third]);
         t.ok(errors.calledWithMatch('bad-address'));
         t.ok(errors.calledWithMatch(`${second}. The admin account cannot pay the fee.`));
-        t.is(state.getIndexerSequenceState.callCount, 3);
+        t.is(state.getCurrentTxv.callCount, 3);
         t.ok(state.getWhitelistOutcome.firstCall.calledBefore(files.appendWhitelistAddress.firstCall));
         t.ok(state.append.notCalled);
     });
@@ -286,6 +292,42 @@ if (isBareRuntime) {
         t.ok(state.appendWhitelist.calledOnce);
     });
 
+    test('MainSettlementBus releases the store after a missing checkpoint aborts startup', async t => {
+        const { default: esmock } = await import('esmock');
+        const { loadRelease } = await import('../helpers/hardfork.js');
+        const config = overrideConfig({ storesDirectory: await t.tmp(), enableWallet: false });
+        const State = await loadRelease(config, [{ id: 1, previousFork: null, name: 'first', checkpoint: null }]);
+        const { MainSettlementBus } = await esmock('../../src/index.js', {
+            '../../src/core/state/State.js': { default: State },
+        });
+
+        const msb = new MainSettlementBus(config);
+        await t.exception(() => msb.ready(), /Missing signed hardfork checkpoint for HF1/);
+        await msb.close();
+
+        const reopened = new Corestore(config.storesFullPath);
+        t.teardown(() => reopened.close());
+        await reopened.ready();
+        t.ok(reopened.opened, 'another store can open the same directory in this process');
+    });
+
+    test('MainSettlementBus preserves the startup error and releases the store if State.close fails', async t => {
+        const failure = new Error('Admin lookup failed');
+        const loaded = await loadMainSettlementBus({ stateOverrides: {
+            getAdminEntry: sinon.stub().rejects(failure),
+            close: sinon.stub().rejects(new Error('State cleanup failed')),
+        } });
+        const log = sinon.stub(console, 'error');
+        t.teardown(() => log.restore());
+        const msb = new loaded.MainSettlementBus(buildConfig());
+        t.is(await msb.ready().catch(error => error), failure);
+        await msb.close();
+        t.ok(loaded.network.close.calledOnce);
+        t.ok(loaded.state.close.calledOnce);
+        t.ok(loaded.store.close.calledOnce);
+        t.ok(log.calledOnce);
+    });
+
     test('MainSettlementBus logs local autobase role status', async t => {
         const consoleLog = sinon.stub(console, 'log');
         t.teardown(() => consoleLog.restore());
@@ -299,6 +341,26 @@ if (isBareRuntime) {
         t.ok(consoleLog.calledWith("isWriter: false"));
 
         await msb.close();
+    });
+
+    test('/stats reports the active writer count on a network without a legacy writer index', async t => {
+        const loaded = await loadMainSettlementBus();
+        const msb = new loaded.MainSettlementBus(buildConfig());
+        const log = sinon.stub(console, 'log');
+        t.teardown(async () => {
+            log.restore();
+            await msb.close();
+        });
+        await msb.ready();
+        const { state } = loaded;
+        state.getActiveWriterCount = sinon.stub().resolves(3);
+        state.base.view = { core: { length: 10, signedLength: 10, treeHash: async () => b4a.alloc(32) } };
+        state.base.system = { core: { length: 12, treeHash: async () => b4a.alloc(32) } };
+
+        await msb.verifyDag();
+
+        t.ok(state.getActiveWriterCount.calledOnceWithExactly());
+        t.ok(log.calledWith('Active Writers (including admin, excluding other indexers):', 3));
     });
 
     test('MainSettlementBus reports replication stalls and stops its guard on close', async t => {
@@ -396,12 +458,12 @@ if (isBareRuntime) {
 
         loaded.state.getAdminEntry.resolves(adminEntryFor(wallet, loaded.state));
         loaded.state.getSigned.resolves(null);
-        loaded.state.getIndexerSequenceState.resolves(txValidity);
+        loaded.state.getCurrentTxv.resolves(txValidity);
 
         await msb.handleEpochGenesisInitialization(validGenesisConsensusConfig());
 
         t.ok(loaded.state.getSignedConsensusConfig.calledOnce);
-        t.ok(loaded.state.getIndexerSequenceState.calledOnce);
+        t.ok(loaded.state.getCurrentTxv.calledOnce);
         t.ok(loaded.state.append.calledOnce);
 
         const encodedPayload = loaded.state.append.firstCall.args[0];
@@ -559,7 +621,7 @@ if (isBareRuntime) {
             errorMessageIncludes('VDF difficulty must be a positive unsigned 32-bit integer.')
         );
 
-        t.ok(loaded.state.getIndexerSequenceState.notCalled);
+        t.ok(loaded.state.getCurrentTxv.notCalled);
         t.ok(loaded.state.append.notCalled);
 
         await msb.close();
@@ -584,7 +646,7 @@ if (isBareRuntime) {
             errorMessageIncludes('VDF discriminant bit size must be one of: 1024, 2048, 4096.')
         );
 
-        t.ok(loaded.state.getIndexerSequenceState.notCalled);
+        t.ok(loaded.state.getCurrentTxv.notCalled);
         t.ok(loaded.state.append.notCalled);
 
         await msb.close();
@@ -622,7 +684,7 @@ if (isBareRuntime) {
             await t.exception(() => msb.handleEpochGenesisInitialization(invalidConfig));
         }
 
-        t.ok(loaded.state.getIndexerSequenceState.notCalled);
+        t.ok(loaded.state.getCurrentTxv.notCalled);
         t.ok(loaded.state.append.notCalled);
 
         await msb.close();
@@ -654,7 +716,7 @@ if (isBareRuntime) {
         );
 
         t.ok(loaded.state.append.notCalled);
-        t.ok(loaded.state.getIndexerSequenceState.notCalled);
+        t.ok(loaded.state.getCurrentTxv.notCalled);
 
         await msb.close();
     });
@@ -672,12 +734,12 @@ if (isBareRuntime) {
         await msb.ready();
 
         loaded.state.getAdminEntry.resolves(adminEntryFor(wallet, loaded.state));
-        loaded.state.getIndexerSequenceState.resolves(txValidity);
+        loaded.state.getCurrentTxv.resolves(txValidity);
 
         await msb.handleSetConsensusConfig(validConsensusConfig());
 
         t.ok(loaded.state.requireSignedConsensusConfig.notCalled);
-        t.ok(loaded.state.getIndexerSequenceState.calledOnce);
+        t.ok(loaded.state.getCurrentTxv.calledOnce);
         t.ok(loaded.state.append.calledOnce);
 
         const encodedPayload = loaded.state.append.firstCall.args[0];
@@ -799,7 +861,7 @@ if (isBareRuntime) {
         }
 
         t.ok(loaded.state.requireSignedConsensusConfig.notCalled);
-        t.ok(loaded.state.getIndexerSequenceState.notCalled);
+        t.ok(loaded.state.getCurrentTxv.notCalled);
         t.ok(loaded.state.append.notCalled);
 
         await msb.close();
@@ -847,9 +909,95 @@ if (isBareRuntime) {
         }
 
         t.ok(loaded.state.requireSignedConsensusConfig.notCalled);
-        t.ok(loaded.state.getIndexerSequenceState.notCalled);
+        t.ok(loaded.state.getCurrentTxv.notCalled);
         t.ok(loaded.state.append.notCalled);
 
         await msb.close();
+    });
+
+    function postBroadcast(msbInstance, request) {
+        return new Promise(resolve => {
+            const req = new EventEmitter();
+            handleBroadcastTransaction({ req, msbInstance, respond: (status, body) => resolve({ status, body }) });
+            const payload = b4a.toString(b4a.from(JSON.stringify(request)), 'base64');
+            req.emit('data', b4a.from(JSON.stringify({ payload })));
+            req.emit('end');
+        });
+    }
+
+    test('RPC | only locally confirmed TXV expiry returns HTTP 400', async t => {
+        const config = overrideConfig({ enableRoleRequester: false, enableWallet: false, replicationStallTimeout: 0 });
+        const sender = await createWallet(config);
+        const validator = await new WalletProvider(config).generate({ derivationPath: config.derivationPath });
+        const fixture = await loadMainSettlementBus();
+        const bus = new fixture.MainSettlementBus(config);
+        t.teardown(() => bus.close());
+        await bus.ready();
+
+        const old = b4a.alloc(32, 22);
+        const current = b4a.alloc(32, 33);
+        const tx = await applyStateMessageFactory(sender, config).buildPartialTransactionOperationMessage(
+            sender.address, b4a.alloc(32, 77), old, b4a.alloc(32, 44), b4a.alloc(32, 55), config.bootstrap, 'json'
+        );
+        const transfer = await applyStateMessageFactory(sender, config).buildPartialTransferOperationMessage(
+            sender.address, validator.address, $TNK(1n), old, 'json'
+        );
+        const session = { preferredProtocol: 'v1', supportedProtocols: { V1: 'v1', LEGACY: 'legacy' } };
+        const manager = {
+            connectedPeers: () => [validator.publicKey.toString('hex')],
+            getConnection: () => ({ protocolSessions: { validator: session } }),
+            sendSingleMessage: sinon.stub().resolves(NetworkResultCode.RESULT_CODE_TX_EXPIRED),
+            incrementSentCount: sinon.spy(),
+            getSentCount: () => 1,
+            remove: sinon.spy(),
+        };
+        Object.assign(fixture.state, {
+            get: async () => null,
+            getTxvWindow: async () => ({ current, previous: null }),
+            isValidatorAddress: async () => true,
+            getNodeEntryUnsigned: async () => ({ balance: $TNK(100n) }),
+        });
+        fixture.network.validatorMessageOrchestrator = new ValidatorMessageOrchestrator(
+            manager, fixture.state, config, sender
+        );
+
+        const expired = { status: 400, body: { error: 'Transaction has expired.' } };
+        t.alike(await postBroadcast(bus, transfer), expired, 'local TRANSFER as control');
+        t.alike(await postBroadcast(bus, tx), expired, 'local TX');
+        const invalid = { ...tx, txo: { ...tx.txo, is: '00'.repeat(64) } };
+        t.alike(await postBroadcast(bus, invalid), {
+            status: 400, body: { error: 'Invalid transaction payload.' }
+        }, 'other TX validation failures retain the previous response');
+        t.ok(manager.sendSingleMessage.notCalled);
+
+        // The signed transfer is still in the local window, but no other validator is connected.
+        fixture.state.getTxvWindow = async () => ({ current, previous: old });
+        const mismatch = await postBroadcast(bus, transfer);
+        t.is(mismatch.status, 503);
+        t.ok(mismatch.body.error.includes('Retry after synchronization.'));
+        t.ok(manager.sendSingleMessage.calledOnce, 'no retry to the same validator');
+
+        // The window can also advance locally while waiting for the remote response.
+        fixture.state.getTxvWindow = sinon.stub()
+            .onFirstCall().resolves({ current, previous: old })
+            .onSecondCall().resolves({ current: b4a.alloc(32, 44), previous: current });
+        t.alike(await postBroadcast(bus, transfer), expired, 'local recheck confirms the remote expiry');
+        t.ok(manager.sendSingleMessage.calledTwice, 'a new submission can use the validator again');
+
+        // A single POST succeeds when a second validator recognizes the current TXV.
+        const fresh = await applyStateMessageFactory(sender, config).buildPartialTransferOperationMessage(
+            sender.address, validator.address, $TNK(1n), current, 'json'
+        );
+        fixture.state.getTxvWindow = async () => ({ current, previous: old });
+        fixture.state.waitForUnsigned = sinon.stub().resolves(true);
+        manager.connectedPeers = () => [validator.publicKey.toString('hex'), testKeyPair2.publicKey];
+        manager.sendSingleMessage.resetHistory();
+        manager.sendSingleMessage.onSecondCall().resolves(NetworkResultCode.RESULT_CODE_OK);
+        const accepted = await postBroadcast(bus, fresh);
+        t.is(accepted.status, 200);
+        t.is(accepted.body.result.tx, fresh.tro.tx);
+        t.ok(manager.sendSingleMessage.calledTwice);
+        t.not(manager.sendSingleMessage.firstCall.args[1], manager.sendSingleMessage.secondCall.args[1]);
+        t.ok(manager.remove.notCalled, 'the validator stays in the pool');
     });
 }

@@ -7,6 +7,8 @@ export function prepareOperation({ state, base }, value, overrides = new Map()) 
     const op = safeDecodeApplyOperation(value);
     const node = { value, from: { key: base.local.key } };
     const readOnly = {
+        version: base.view.version,
+        getBySeq: seq => base.view.getBySeq(seq),
         get: async key => overrides.has(key) ? { value: overrides.get(key) } : base.view.get(key)
     };
     return state._getApplyOperationHandler(op.type)(op, readOnly, { system: base.system }, node, readOnly);

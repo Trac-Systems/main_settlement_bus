@@ -8,6 +8,7 @@ import nodeEntryUtils, { setWritingKey } from '../../utils/nodeEntry.js';
 import { BALANCE_FEE, PERCENT_75, toBalance } from '../../utils/balance.js';
 import { ChangeType, putChange } from '../ApplyChanges.js';
 
+/** @param {import('../SharedApply.js').SharedApplyBase} baseState */
 export const handleApplyAdminRecoveryOperation = baseState => class extends baseState {
 
     /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
@@ -112,13 +113,8 @@ export const handleApplyAdminRecoveryOperation = baseState => class extends base
         }
 
         // verify tx validity - prevent deferred execution attack
-        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
-        if (indexersSequenceState === null) {
-            return this._failApply("Indexer sequence state is invalid.");
-        }
-        if (!b4a.equals(op.rao.txv, indexersSequenceState)) {
-            return this._failApply("Transaction was not executed.");
-        }
+        const txvFailure = await this._validateTxvApply(op.rao.txv, batch, base);
+        if (txvFailure) return txvFailure;
 
         const validatorEntryBuffer = await this._getEntryApply(validatorAddressString, batch);
 

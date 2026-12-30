@@ -12,8 +12,11 @@ import { buildRequestUrl } from "./utils/url.js";
 import { bufferToBigInt, licenseBufferToBigInt } from "../src/utils/amountSerialization.js";
 import { isAddressValid } from "../src/core/state/utils/address.js";
 import { getConfirmedParameter } from "./utils/confirmedParameter.js";
-import { BroadcastError, ValidationError } from "../src/utils/errors.js";
-import { OperationType } from "../src/utils/constants.js";
+import {
+    BroadcastError, TransactionExpiryMismatchError, TxvUnavailableError, ValidationError
+} from "../src/utils/errors.js";
+import { NetworkResultCode, OperationType } from "../src/utils/constants.js";
+import { getResultCode } from "../src/core/network/protocols/validators/v1/V1ProtocolError.js";
 
 export async function handleHealth({ msbInstance, respond }) {
     try {
@@ -123,7 +126,11 @@ async function handleHtlcSubmission({ req, msbInstance, respond }, type, operati
         const result = await submit.call(msbInstance, payload);
         respond(200, { result: { ...result, message: 'Transaction broadcasted successfully.' } });
     } catch (error) {
+        if (getResultCode(error) === NetworkResultCode.RESULT_CODE_TX_EXPIRED) {
+            return respond(400, { error: 'Transaction has expired.' });
+        }
         if (error instanceof ValidationError) return respond(400, { error: error.message });
+        if (error instanceof TransactionExpiryMismatchError) return respond(503, { error: error.message });
         if (error instanceof BroadcastError) return respond(429, { error: error.message });
         console.error('Error in HTLC submission:', error);
         respond(500, { error: 'An error occurred processing the transaction.' });
@@ -158,9 +165,15 @@ export async function handleHtlc({ req, msbInstance, respond }) {
         respond(500, { error: 'An error occurred processing the request.' });
     }
 }
+
 export async function handleTxv({ msbInstance, respond }) {
-    const txv = await msbInstance.getTxv();
-    respond(200, { txv });
+    try {
+        const txv = await msbInstance.getTxv();
+        respond(200, { txv });
+    } catch (error) {
+        if (error instanceof TxvUnavailableError) return respond(503, { error: error.message });
+        throw error;
+    }
 }
 
 export async function handleFee({ msbInstance, respond }) {
@@ -223,11 +236,16 @@ export async function handleBroadcastTransaction({ msbInstance, respond, req }) 
             let code = 500;
             let errorMsg = 'An error occurred processing the transaction.';
 
+            if (getResultCode(error) === NetworkResultCode.RESULT_CODE_TX_EXPIRED) {
+                return respond(400, { error: 'Transaction has expired.' });
+            }
             if (error instanceof ValidationError || error instanceof SyntaxError) {
                 code = 400;
                 errorMsg = error.message;
-            } 
-            else if (error instanceof BroadcastError) {
+            } else if (error instanceof TransactionExpiryMismatchError) {
+                code = 503;
+                errorMsg = error.message;
+            } else if (error instanceof BroadcastError) {
                 code = 429;
                 errorMsg = error.message;
             }

@@ -1,7 +1,7 @@
 import b4a from 'b4a';
 import { applyStateMessageFactory } from '../../../../../src/messages/state/applyStateMessageFactory.js';
 import { safeEncodeApplyOperation } from '../../../../../src/codecs/apply/applyOperationCodec.js';
-import { deriveIndexerSequenceState, eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
+import { deriveTxv, eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
 import {
     setupAddWriterScenario,
     selectWriterPeer,
@@ -51,7 +51,7 @@ export async function buildAddIndexerPayload(
         throw new Error('buildAddIndexerPayload requires an admin peer.');
     }
 
-    const txValidity = await deriveIndexerSequenceState(adminPeer.base);
+    const txValidity = await deriveTxv(adminPeer.base);
     return safeEncodeApplyOperation(
         await applyStateMessageFactory(adminPeer.wallet, config)
             .buildCompleteAddIndexerMessage(adminPeer.wallet.address, writerPeer.wallet.address, txValidity)
@@ -145,7 +145,7 @@ export async function buildRemoveIndexerPayload(
         throw new Error('buildRemoveIndexerPayload requires an admin peer.');
     }
 
-    const txValidity = await deriveIndexerSequenceState(adminPeer.base);
+    const txValidity = await deriveTxv(adminPeer.base);
     return safeEncodeApplyOperation(
         await applyStateMessageFactory(adminPeer.wallet, config)
             .buildCompleteRemoveIndexerMessage(adminPeer.wallet.address, indexerPeer.wallet.address, txValidity)

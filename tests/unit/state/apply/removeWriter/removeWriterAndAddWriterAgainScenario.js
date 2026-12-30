@@ -12,8 +12,6 @@ import {
     assertAddWriterSuccessState
 } from '../addWriter/addWriterScenarioHelpers.js';
 import { eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
-import lengthEntryUtils from '../../../../../src/core/state/utils/lengthEntry.js';
-import { EntryType } from '../../../../../src/utils/constants.js';
 
 export default function removeWriterAndAddWriterAgainScenario() {
     test('State.apply removeWriter followed by addWriter re-promotes the same node', async t => {
@@ -60,10 +58,6 @@ export default function removeWriterAndAddWriterAgainScenario() {
 
         const writerBalanceBeforeReAdd = b4a.from(decodedWriterAfterRemoval.balance);
         const validatorBalanceBeforeReAdd = b4a.from(decodedValidatorBeforeReAdd.balance);
-        const writersLengthEntry = await validatorPeer.base.view.get(EntryType.WRITERS_LENGTH);
-        const nextWriterIndex = writersLengthEntry
-            ? lengthEntryUtils.decodeBE(writersLengthEntry.value)
-            : 0;
 
         const reAddPayload = await buildAddWriterPayload(context, {
             readerPeer: writerPeer,
@@ -80,8 +74,7 @@ export default function removeWriterAndAddWriterAgainScenario() {
             writerInitialBalance: writerBalanceBeforeReAdd,
             validatorBalanceBefore: validatorBalanceBeforeReAdd,
             payload: reAddPayload,
-            writerKeyBuffer: writerPeer.base.local.key,
-            expectedWriterIndex: nextWriterIndex
+            writerKeyBuffer: writerPeer.base.local.key
         });
     });
 }

@@ -1,5 +1,6 @@
 import b4a from 'b4a';
 import tracCryptoApi from 'trac-crypto-api';
+import { matchesTxv } from '../../../../../state/utils/transactionValidity.js';
 import StateValidationSchema from '../../../../../state/validators/StateValidationSchema.js';
 import {bufferToAddress} from "../../../../../state/utils/address.js";
 import {createMessage} from "../../../../../../utils/buffer.js";
@@ -185,12 +186,12 @@ class PartialOperationValidator {
     }
 
     async validateTransactionValidity(payload) {
-        const currentTxv = await this.state.getIndexerSequenceState()
+        const window = await this.state.getTxvWindow();
         const operationKey = operationsUtils.operationToPayload(payload.type);
         const operation = payload[operationKey];
         const incomingTxv = operation.txv
 
-        if (!b4a.equals(currentTxv, incomingTxv)) {
+        if (!matchesTxv(window, incomingTxv)) {
             throw new V1ProtocolError(NetworkResultCode.RESULT_CODE_TX_EXPIRED, 'Transaction has expired.');
         }
     }

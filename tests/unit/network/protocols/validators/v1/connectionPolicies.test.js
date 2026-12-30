@@ -21,6 +21,12 @@ test('connectionPolicies maps TX_ALREADY_PENDING to NO_ROTATE', t => {
     );
 });
 
+test('connectionPolicies keeps both peers connected when a transaction expires', t => {
+    const expired = NetworkResultCode.RESULT_CODE_TX_EXPIRED;
+    t.is(resultToValidatorAction(expired), SENDER_ACTION.NO_ROTATE);
+    t.absent(shouldEndConnection(expired));
+});
+
 test('connectionPolicies maps TX_COMMITTED_RECEIPT_MISSING to ROTATE', t => {
     t.is(
         resultToValidatorAction(NetworkResultCode.RESULT_CODE_TX_COMMITTED_RECEIPT_MISSING),

@@ -1,5 +1,8 @@
 import { generateUUID, publicKeyToAddress } from '../../../utils/helpers.js';
-import { operationToPayload } from '../../../utils/applyOperations.js';
+import { isHtlc, operationToPayload } from '../../../utils/applyOperations.js';
+import { TransactionExpiryMismatchError, ValidationError } from '../../../utils/errors.js';
+import { matchesTxv } from '../../state/utils/transactionValidity.js';
+import PartialHtlcValidator from '../protocols/validators/shared/validators/PartialHtlcValidator.js';
 import { networkMessageFactory } from "../../../messages/network/v1/networkMessageFactory.js";
 import { NETWORK_CAPABILITIES, NetworkResultCode } from "../../../utils/constants.js";
 import {
@@ -7,6 +10,7 @@ import {
 } from "../../../codecs/apply/applyOperationCodec.js";
 import { normalizeMessageByOperationType } from "../../../utils/normalizers.js";
 import { resultToValidatorAction, SENDER_ACTION } from "../protocols/validators/v1/connectionPolicies.js";
+import { getResultCode, V1ProtocolError } from '../protocols/validators/v1/V1ProtocolError.js';
 import { isPeerConnectionError } from '../shared/PeerConnectionManager.js';
 /**
  * ValidatorMessageOrchestrator coordinates message submission, retry, and validator management.
@@ -40,11 +44,12 @@ class ValidatorMessageOrchestrator {
      * a validator whose address equals `message.address` (requester), because
      * validator-side checks reject that flow.
      *
-     * @param {object} [message] Outgoing operation payload.
+     * @param {object} message Outgoing operation payload.
      * @param {string} [message.address] Requester address (bech32m).
+     * @param {Set<string>} expiredPeers Validators that reported expiry for this submission.
      * @returns {Promise<string|null>} Selected validator public key hex, or null when unavailable.
      */
-    async #pickValidatorForMessage(message) {
+    async #pickValidatorForMessage(message, expiredPeers) {
         const requesterAddress = message?.address;
 
         if (!requesterAddress) return null
@@ -54,11 +59,11 @@ class ValidatorMessageOrchestrator {
             return null;
         }
 
-        const eligible = connected.filter((publicKey) => {
-            return publicKeyToAddress(publicKey, this.#config) !== requesterAddress;
+        const pool = connected.filter((publicKey) => {
+            return !expiredPeers.has(publicKey) && publicKeyToAddress(publicKey, this.#config) !== requesterAddress;
         });
+        if (!pool.length && !expiredPeers.size) pool.push(...connected);
 
-        const pool = [...(eligible.length > 0 ? eligible : connected)];
         while (pool.length > 0) {
             const index = Math.floor(Math.random() * pool.length);
             const [publicKey] = pool.splice(index, 1);
@@ -74,15 +79,23 @@ class ValidatorMessageOrchestrator {
      * @param {object} message - The message object to be sent
      * @param retries - The current retry count for this message
      * @returns {Promise<boolean>} - true if successful, false otherwise
+     * @throws {V1ProtocolError} When local validation confirms expiry.
+     * @throws {TransactionExpiryMismatchError} When remote expiry cannot be confirmed locally and retries run out.
      */
     async send(message, retries = 0) {
-        if (retries > this.#config.maxRetries) {
-            console.warn(`ValidatorMessageOrchestrator: Max retries reached for message ${JSON.stringify(message)}. Aborting send.`);
+        return this.#send(message, retries, new Set());
+    }
+
+    async #send(message, retries, expiredPeers) {
+        const exhausted = retries > this.#config.maxRetries;
+        const validatorPublicKey = exhausted ? null : await this.#pickValidatorForMessage(message, expiredPeers);
+        if (!validatorPublicKey) {
+            if (expiredPeers.size) throw new TransactionExpiryMismatchError();
+            if (exhausted) console.warn('ValidatorMessageOrchestrator: Max retries reached. Aborting send.');
             return false;
         }
 
-        const validatorPublicKey = await this.#pickValidatorForMessage(message);
-        if (!validatorPublicKey) return false;
+        const retry = () => this.#send(message, retries + 1, expiredPeers);
         console.log("Sending message to validator:", publicKeyToAddress(validatorPublicKey, this.#config));
 
         /* NOTE: Since the retry logic for Legacy is handled here, and is very unique to the protocol,
@@ -96,7 +109,7 @@ class ValidatorMessageOrchestrator {
 
         // TODO: After Legacy is deprecated, we don't need to check preferred protocol here.
         const validatorConnection = this.validatorConnectionManager.getConnection(validatorPublicKey);
-        if (!validatorConnection) return this.send(message, retries + 1);
+        if (!validatorConnection) return retry();
         const preferredProtocol = validatorConnection.protocolSessions.validator.preferredProtocol;
         let success = false;
         if (preferredProtocol === validatorConnection.protocolSessions.validator.supportedProtocols.LEGACY) {
@@ -104,12 +117,12 @@ class ValidatorMessageOrchestrator {
             try {
                 success = await this.#attemptSendMessageForLegacy(validatorPublicKey, message);
             } catch {
-                success = await this.send(message, retries + 1);
+                return retry();
             }
             if (!success) {
                 // Remove validator and retry
                 this.validatorConnectionManager.remove(validatorPublicKey);
-                success = await this.send(message, retries + 1);
+                return retry();
             }
         } else if (preferredProtocol === validatorConnection.protocolSessions.validator.supportedProtocols.V1) {
             // TODO: This is probably better placed inside the V1 protocol definition.
@@ -124,55 +137,70 @@ class ValidatorMessageOrchestrator {
                     NETWORK_CAPABILITIES
                 );
 
-            await this.validatorConnectionManager.sendSingleMessage(v1Message, validatorPublicKey)
-                .then(
-                    async (resultCode) => {
-                        if (await this.#isIdempotentSuccess(resultCode, message)) {
-                            success = true;
-                            return;
-                        }
-
-                        // TODO: When we will deprecate the legacy protocol, we should refactor this scope, to propagate domain-error with result code.
-                        const action = resultToValidatorAction(resultCode);
-                        switch (action) {
-                            case SENDER_ACTION.SUCCESS:
-                                success = true;
-                                //TODO: Create a function for action below, and replace it also in legacy flow.
-                                this.incrementSentCount(validatorPublicKey);
-                                if (this.shouldRemove(validatorPublicKey)) {
-                                    this.validatorConnectionManager.remove(validatorPublicKey);
-                                }
-                                break;
-                            case SENDER_ACTION.ROTATE:
-                                this.validatorConnectionManager.remove(validatorPublicKey);
-                                break;
-                            case SENDER_ACTION.NO_ROTATE:
-                                // ignore
-                                break;
-                            default:
-                                this.validatorConnectionManager.remove(validatorPublicKey);
-                                console.warn(
-                                    `ValidatorMessageOrchestrator: Unrecognized action from connectionPolicies: ${action}.
-                                     ResultCode was: ${resultCode}. Removing validator ${publicKeyToAddress(validatorPublicKey, this.#config)}`
-                                );
-                                break;
-                        }
+            let resultCode;
+            try {
+                resultCode = await this.validatorConnectionManager.sendSingleMessage(v1Message, validatorPublicKey);
+                if (await this.#isIdempotentSuccess(resultCode, message)) return true;
+            } catch (error) {
+                resultCode = getResultCode(error);
+                if (resultCode !== NetworkResultCode.RESULT_CODE_TX_EXPIRED) {
+                    if (isPeerConnectionError(error)) {
+                        console.warn(`ValidatorMessageOrchestrator: Connection Error: ${error.message}`);
+                    } else {
+                        this.validatorConnectionManager.remove(validatorPublicKey);
                     }
-                )
-                .catch(
-                    async (err) => {
-                        if (isPeerConnectionError(err)) {
-                            success = await this.send(message, retries + 1);
-                            console.warn(`ValidatorMessageOrchestrator: Connection Error: ${err.message}`);
-                        } else {
-                            this.validatorConnectionManager.remove(validatorPublicKey);
-                            success = await this.send(message, retries + 1);
-                        }
-                    }
-                )
+                    return retry();
+                }
+            }
 
+            const action = resultToValidatorAction(resultCode);
+            switch (action) {
+                case SENDER_ACTION.SUCCESS:
+                    this.incrementSentCount(validatorPublicKey);
+                    if (this.shouldRemove(validatorPublicKey)) {
+                        this.validatorConnectionManager.remove(validatorPublicKey);
+                    }
+                    return true;
+                case SENDER_ACTION.ROTATE:
+                    this.validatorConnectionManager.remove(validatorPublicKey);
+                    return false;
+                case SENDER_ACTION.NO_ROTATE:
+                    if (resultCode !== NetworkResultCode.RESULT_CODE_TX_EXPIRED) return false;
+                    // V1 does not say which peer is ahead. Keep the connection for other submissions.
+                    await this.#recheckExpiry(normalizedMessage);
+                    expiredPeers.add(validatorPublicKey);
+                    return retry();
+                default:
+                    this.validatorConnectionManager.remove(validatorPublicKey);
+                    console.warn(
+                        `ValidatorMessageOrchestrator: Unrecognized action from connectionPolicies: ${action}.
+                         ResultCode was: ${resultCode}. Removing validator ${publicKeyToAddress(validatorPublicKey, this.#config)}`
+                    );
+                    return false;
+            }
         }
         return success;
+    }
+
+    async #recheckExpiry(payload) {
+        if (isHtlc(payload.type)) {
+            // A claim can expire at its refund epoch while its TXV is still valid.
+            const validator = new PartialHtlcValidator(this.state, null, this.#config);
+            try {
+                await validator.validate(payload);
+            } catch (error) {
+                if (error instanceof V1ProtocolError && error.resultCode !== NetworkResultCode.RESULT_CODE_TX_EXPIRED) {
+                    throw new ValidationError(error.message);
+                }
+                throw error;
+            }
+            return;
+        }
+
+        const operation = payload[operationToPayload(payload.type)];
+        if (!matchesTxv(await this.state.getTxvWindow(), operation.txv)) {
+            throw new V1ProtocolError(NetworkResultCode.RESULT_CODE_TX_EXPIRED, 'Transaction has expired.');
+        }
     }
 
     /**

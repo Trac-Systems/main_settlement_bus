@@ -1,5 +1,7 @@
 import { test } from 'brittle';
 import b4a from 'b4a';
+import { prepareOperation } from '../common/prepareOperation.js';
+import { Status } from '../../../../../src/core/state/utils/transaction.js';
 import InvalidPayloadValidationScenario from '../common/payload-structure/invalidPayloadValidationScenario.js';
 import RequesterAddressValidationScenario from '../common/requesterAddressValidationScenario.js';
 import createRequesterInvalidChecksumScenario from '../common/requesterInvalidChecksumScenario.js';
@@ -15,7 +17,6 @@ import InvalidSignatureValidationScenario, {
 import InvalidMessageComponentValidationScenario, {
     MessageComponentStrategy
 } from '../common/invalidMessageComponentValidationScenario.js';
-import IndexerSequenceStateInvalidScenario from '../common/indexer/indexerSequenceStateInvalidScenario.js';
 import TransactionValidityMismatchScenario from '../common/transactionValidityMismatchScenario.js';
 import { registerConsensusControlPayloadValidationSuite } from '../common/consensusControlPayloadValidationSuite.js';
 import {
@@ -260,13 +261,17 @@ for (const [label, strategy] of [
     }).performScenario();
 }
 
-new IndexerSequenceStateInvalidScenario({
-    title: 'State.apply SET_CONSENSUS_CONFIG fails closed when indexer state is unavailable',
-    setupScenario: setupSetConsensusConfigScenario,
-    buildValidPayload: buildSetConsensusConfigPayload,
-    assertStateUnchanged: assertRejectedLocally,
-    expectedLogs: ['Indexer sequence state is invalid.']
-}).performScenario();
+test('State.apply SET_CONSENSUS_CONFIG uses the epoch hash without hashing live membership', async t => {
+    const context = await setupSetConsensusConfigScenario(t);
+    const { state, base } = context.adminBootstrap;
+    const payload = await buildSetConsensusConfigPayload(context);
+    const system = { get indexers() { throw new Error('Unexpected indexer read'); } };
+    const plan = await prepareOperation({ state, base: { local: base.local, view: base.view, system } }, payload);
+    t.is(plan.status, Status.SUCCESS, plan.reason);
+    await appendAndUpdate(base, payload);
+    await assertCurrentConfigId(t, base, 1);
+    await assertOperationRecorded(t, base, payload, true);
+});
 
 new TransactionValidityMismatchScenario({
     title: 'State.apply SET_CONSENSUS_CONFIG rejects a correctly signed stale tx validity',

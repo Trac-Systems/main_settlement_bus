@@ -358,7 +358,7 @@ new IndexerSequenceStateInvalidScenario({
     setupScenario: setupSetGenesisEpochScenario,
     buildValidPayload: buildSetGenesisEpochPayload,
     assertStateUnchanged: assertRejectedLocally,
-    expectedLogs: ['Indexer sequence state is invalid.']
+    expectedLogs: ['Invalid transaction validity state.']
 }).performScenario();
 
 // op.cco.txv !== indexersSequenceState
@@ -402,8 +402,7 @@ test('State.apply SET_GENESIS_EPOCH detects the same transaction in consecutive 
     assertLog(t, logs, 'Operation has already been applied.');
 });
 
-// currentEpoch !== null
-test('State.apply SET_GENESIS_EPOCH ignores any non-null current epoch entry', async t => {
+test('State.apply SET_GENESIS_EPOCH rejects a malformed current epoch without reverting to legacy TXV', async t => {
     const context = await setupSetGenesisEpochScenario(t);
     const payload = await buildSetGenesisEpochPayload(context);
     const { logs, result } = captureApplyErrors(() =>
@@ -416,7 +415,7 @@ test('State.apply SET_GENESIS_EPOCH ignores any non-null current epoch entry', a
     await result;
 
     await assertGenesisUninitialized(t, context.adminBootstrap.base, payload);
-    assertLog(t, logs, 'Current epoch is set. Cannot set a new genesis epoch');
+    assertLog(t, logs, 'Invalid transaction validity state.');
 });
 
 test('State.apply SET_GENESIS_EPOCH ignores a second distinct genesis in one batch', async t => {

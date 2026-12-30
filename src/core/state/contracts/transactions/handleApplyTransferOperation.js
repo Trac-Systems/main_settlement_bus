@@ -9,6 +9,7 @@ import transactionUtils, { Status } from '../../utils/transaction.js';
 import { PERCENT_75, toBalance } from '../../utils/balance.js';
 import { putChange } from '../ApplyChanges.js';
 
+/** @param {import('../SharedApply.js').SharedApplyBase} baseState */
 export const handleApplyTransferOperation = baseState => class extends baseState {
 
     /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
@@ -100,14 +101,8 @@ export const handleApplyTransferOperation = baseState => class extends baseState
         }
 
         // verify tx validity - prevent deferred execution attack
-        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
-        if (indexersSequenceState === null) {
-            return this._failApply("Indexer sequence state is invalid.");
-        }
-
-        if (!b4a.equals(op.tro.txv, indexersSequenceState)) {
-            return this._failApply("Transaction was not executed.");
-        }
+        const txvFailure = await this._validateTxvApply(op.tro.txv, batch, base);
+        if (txvFailure) return txvFailure;
 
         const validatorEntryBuffer = await this._getEntryApply(validatorAddressString, batch);
 

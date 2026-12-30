@@ -8,6 +8,7 @@ import { Status } from '../../utils/transaction.js';
 import { ChangeType, putChange } from '../ApplyChanges.js';
 import { validateWriterOperation } from './validateWriterOperation.js';
 
+/** @param {import('../SharedApply.js').SharedApplyBase} baseState */
 export const handleApplyRemoveWriterOperation = baseState => class extends baseState {
 
     /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */

@@ -22,7 +22,9 @@ import {
     handleTxv,
     handleUnconfirmedLength,
 } from '../../../rpc/handlers.js';
-import { OperationType } from '../../../src/utils/constants.js';
+import { NetworkResultCode, OperationType } from '../../../src/utils/constants.js';
+import { TransactionExpiryMismatchError } from '../../../src/utils/errors.js';
+import { V1ProtocolError } from '../../../src/core/network/protocols/validators/v1/V1ProtocolError.js';
 import { v1Routes } from '../../../rpc/routes/v1.js';
 
 const lockId = 'ab'.repeat(32);
@@ -201,6 +203,13 @@ test('RPC health and scalar endpoints return their MSB values', async t => {
     t.is(offline.responses[0].status, 503);
 });
 
+test('RPC propagates unexpected TXV read errors to the server error handler', async t => {
+    const msb = { getTxv: sinon.stub().rejects(new Error('TXV read failed')) };
+    const ctx = context(msb, '/v1/txv');
+    await t.exception(() => handleTxv(ctx), /TXV read failed/);
+    t.is(ctx.responses.length, 0);
+});
+
 test('RPC replication route returns the live replication status', async t => {
     const status = { hypercoreStallfix: { patched: true }, stall: { state: 'behind' }, connections: 2 };
     const msb = { opened: true, replicationStatus: sinon.stub().returns(status) };
@@ -355,4 +364,23 @@ test('RPC bulk payload lookup de-duplicates hashes before querying MSB', async t
     await new Promise(resolve => setTimeout(resolve, 0));
     t.is(ctx.responses[0].status, 200);
     t.alike(msb.fetchBulkTxPayloads.firstCall.args[0], [txHash]);
+});
+
+test('RPC returns HTTP 400 for TX_EXPIRED on both generic and HTLC broadcasts', async t => {
+    const expired = new V1ProtocolError(NetworkResultCode.RESULT_CODE_TX_EXPIRED, 'Expired at validator');
+    const msb = { broadcastTransaction: sinon.stub().rejects(expired), htlcLock: sinon.stub().rejects(expired) };
+    const transfer = { type: OperationType.TRANSFER, address, tro: { tx: txHash } };
+    const lock = { type: OperationType.HTLC_LOCK, address, hlo: { tx: txHash } };
+    const expected = [{ status: 400, body: { error: 'Transaction has expired.' } }];
+    t.alike((await submitBroadcast(msb, transfer)).responses, expected);
+    t.alike((await submit(handleHtlcLock, msb, '/v1/htlc', lock)).responses, expected);
+});
+
+test('RPC returns HTTP 503 when validators report expiry but the local operation is still valid', async t => {
+    const mismatch = new TransactionExpiryMismatchError();
+    const msb = { broadcastTransaction: sinon.stub().rejects(mismatch), htlcClaim: sinon.stub().rejects(mismatch) };
+    const claim = { type: OperationType.HTLC_CLAIM, address, hco: { tx: txHash, li: lockId } };
+    const expected = [{ status: 503, body: { error: mismatch.message } }];
+    t.alike((await submitBroadcast(msb, claim)).responses, expected);
+    t.alike((await submit(handleHtlcClaim, msb, `/v1/htlc/${lockId}/claim`, claim, { id: lockId })).responses, expected);
 });

@@ -13,7 +13,7 @@ import { CustomEventType, EntryType } from '../../../../../src/utils/constants.j
 import { applyStateMessageFactory } from '../../../../../src/messages/state/applyStateMessageFactory.js';
 import {
     createWallet,
-    deriveIndexerSequenceState,
+    deriveTxv,
     replicateAndSync,
 } from '../../../../helpers/autobaseTestHelpers.js';
 import { config, overrideConfig } from '../../../../helpers/config.js';
@@ -411,7 +411,7 @@ if (typeof globalThis.Bare !== 'undefined') {
         const wallet = context.adminBootstrap.wallet;
         const genesisOperation = await applyStateMessageFactory(wallet, config).buildCompleteSetGenesisEpochMessage(
             wallet.address,
-            await deriveIndexerSequenceState(base),
+            await deriveTxv(base),
             genesisConfig
         );
         const logs = await captureErrors(() => appendAndUpdate(base, encodeApplyOperation(genesisOperation)));

@@ -38,7 +38,6 @@ const ROTATE_CODES = new Set([
     NetworkResultCode.RESULT_CODE_REQUESTER_PUBLIC_KEY_INVALID,
     NetworkResultCode.RESULT_CODE_TX_HASH_MISMATCH,
     NetworkResultCode.RESULT_CODE_TX_SIGNATURE_INVALID,
-    NetworkResultCode.RESULT_CODE_TX_EXPIRED,
     NetworkResultCode.RESULT_CODE_TX_ALREADY_EXISTS,
     NetworkResultCode.RESULT_CODE_OPERATION_ALREADY_COMPLETED,
     NetworkResultCode.RESULT_CODE_REQUESTER_NOT_FOUND,
@@ -87,6 +86,7 @@ const ROTATE_CODES = new Set([
 
 const NO_ROTATE_CODES = new Set([
     NetworkResultCode.RESULT_CODE_TX_ALREADY_PENDING,
+    NetworkResultCode.RESULT_CODE_TX_EXPIRED,
 ]);
 
 export function resultToValidatorAction(resultCode) {
@@ -102,6 +102,7 @@ export function resultToValidatorAction(resultCode) {
  * - NetworkResultCode.RESULT_CODE_TIMEOUT
  * - NetworkResultCode.RESULT_CODE_TX_ACCEPTED_PROOF_UNAVAILABLE
  * - NetworkResultCode.RESULT_CODE_TX_ALREADY_PENDING
+ * - NetworkResultCode.RESULT_CODE_TX_EXPIRED
  * - NetworkResultCode.RESULT_CODE_TX_HASH_INVALID_FORMAT
  * - NetworkResultCode.RESULT_CODE_INTERNAL_ENQUEUE_VALIDATION_FAILED
  * - NetworkResultCode.RESULT_CODE_TX_COMMITTED_RECEIPT_MISSING
@@ -136,7 +137,6 @@ const VALIDATOR_SIDE_END_CONNECTION_CODES = new Set([
     NetworkResultCode.RESULT_CODE_REQUESTER_PUBLIC_KEY_INVALID,
     NetworkResultCode.RESULT_CODE_TX_HASH_MISMATCH,
     NetworkResultCode.RESULT_CODE_TX_SIGNATURE_INVALID,
-    NetworkResultCode.RESULT_CODE_TX_EXPIRED,
     NetworkResultCode.RESULT_CODE_TX_ALREADY_EXISTS,
     NetworkResultCode.RESULT_CODE_OPERATION_ALREADY_COMPLETED,
     NetworkResultCode.RESULT_CODE_REQUESTER_NOT_FOUND,

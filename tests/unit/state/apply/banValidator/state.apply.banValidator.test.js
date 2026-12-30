@@ -155,7 +155,7 @@ new IndexerSequenceStateInvalidScenario({
     setupScenario: setupBanValidatorScenario,
     buildValidPayload: context => buildBanValidatorPayload(context),
     assertStateUnchanged: (t, context) => assertBanValidatorFailureState(t, context, { skipSync: true }),
-    expectedLogs: ['Indexer sequence state is invalid.']
+    expectedLogs: ['Invalid transaction validity state.']
 }).performScenario();
 
 new TransactionValidityMismatchScenario({

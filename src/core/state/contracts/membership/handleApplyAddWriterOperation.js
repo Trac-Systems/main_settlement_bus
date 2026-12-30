@@ -8,6 +8,7 @@ import { Status } from '../../utils/transaction.js';
 import { ChangeType, putChange } from '../ApplyChanges.js';
 import { validateWriterOperation } from './validateWriterOperation.js';
 
+/** @param {import('../SharedApply.js').SharedApplyBase} baseState */
 export const handleApplyAddWriterOperation = baseState => class extends baseState {
 
     /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
@@ -98,12 +99,6 @@ export const handleApplyAddWriterOperation = baseState => class extends baseStat
             return this._failApply("Failed to add writer. Failed to stake balance for writer.");
         }
 
-        const writersIndex = await this._updateWritersIndex(batch);
-        if (writersIndex === null) {
-            return this._failApply("Failed to add writer. Cannot increment the writer count.");
-        }
-        const { length, incrementedLength } = writersIndex;
-
         /** @type {import('../ApplyChanges.js').ApplyChange[]} */
         const changes = [
             { type: ChangeType.ADD_WRITER, key: op.rao.iw, isIndexer: false },
@@ -113,8 +108,6 @@ export const handleApplyAddWriterOperation = baseState => class extends baseStat
             changes.push(putChange(EntryType.WRITER_ADDRESS + writerKeyHex, op.address));
         }
         changes.push(
-            putChange(EntryType.WRITERS_INDEX + length, op.address),
-            putChange(EntryType.WRITERS_LENGTH, incrementedLength),
             putChange(validatorAddressString, updatedValidatorEntry),
             putChange(txHashHexString, node.value)
         );

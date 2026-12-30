@@ -6,6 +6,7 @@ import addressUtils from '../../utils/address.js';
 import adminEntryUtils from '../../utils/adminEntry.js';
 import { putChange } from '../ApplyChanges.js';
 
+/** @param {import('../SharedApply.js').SharedApplyBase} baseState */
 export const handleApplyDisableBalanceInitializationOperation = baseState => class extends baseState {
 
     /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
@@ -79,14 +80,8 @@ export const handleApplyDisableBalanceInitializationOperation = baseState => cla
         }
 
         // Verify tx validity - prevent deferred execution attack
-        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
-        if (indexersSequenceState === null) {
-            return this._failApply("Indexer sequence state is invalid.");
-        }
-
-        if (!b4a.equals(op.cao.txv, indexersSequenceState)) {
-            return this._failApply("Transaction was not executed.");
-        }
+        const txvFailure = await this._validateTxvApply(op.cao.txv, batch, base);
+        if (txvFailure) return txvFailure;
 
         // Check if the operation has already been applied
         const opEntry = await this._getEntryApply(txHashHexString, batch);

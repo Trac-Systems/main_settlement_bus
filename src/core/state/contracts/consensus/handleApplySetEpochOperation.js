@@ -9,6 +9,7 @@ import addressUtils from '../../utils/address.js';
 import { safeDecodeVdfConfig } from '../../../../codecs/consensus/v1/vdfConfigCodec.js';
 import { ChangeType, putChange } from '../ApplyChanges.js';
 
+/** @param {import('../SharedApply.js').SharedApplyBase} baseState */
 export const handleApplySetEpochOperation = baseState => class extends baseState {
 
     /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */

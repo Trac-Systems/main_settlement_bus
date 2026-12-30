@@ -31,7 +31,7 @@ export default function banValidatorSequentialBansScenario() {
         const funding = context.addWriterScenario?.writerInitialBalance ?? defaultWriterFunding;
         await initializeBalances(context, [[secondValidator.wallet.address, funding]]);
         await whitelistAddress(context, secondValidator.wallet.address);
-        await promotePeerToWriter(t, context, { readerPeer: secondValidator, expectedWriterIndex: 2 });
+        await promotePeerToWriter(t, context, { readerPeer: secondValidator });
 
         const firstEntryBefore = await adminPeer.base.view.get(firstValidator.wallet.address);
         const adminEntryBeforeFirst = await adminPeer.base.view.get(adminPeer.wallet.address);

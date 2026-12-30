@@ -2,7 +2,7 @@ import test from 'brittle';
 import b4a from 'b4a';
 import sinon from 'sinon';
 import { EntryType } from '../../../../src/utils/constants.js';
-import { uint32ToBuffer } from '../../../../src/utils/buffer.js';
+import { uint32ToBuffer, uint64ToBuffer } from '../../../../src/utils/buffer.js';
 import { FEE } from '../../../../src/core/state/utils/transaction.js';
 import { createStateApi } from './stateApiTestHelpers.js';
 
@@ -40,6 +40,53 @@ test('StateApi closes signed checkouts even when the underlying read fails', asy
     await t.exception(() => state.getSigned('key'), /read failed/);
     await t.exception(() => state.getTransactionConfirmedLength('aa'.repeat(32)), /read failed/);
     t.is(close.callCount, 2);
+});
+
+test('StateApi issues signed epoch hashes and checks the live TXV window in a single snapshot', async t => {
+    const { state, base, view, signed, unsigned } = createStateApi();
+    const confirmed = b4a.alloc(32, 1);
+    const pending = b4a.alloc(32, 2);
+    signed.set(EntryType.EPOCH_CURRENT, uint64ToBuffer(1n));
+    signed.set(EntryType.EPOCH + '1', confirmed);
+    unsigned.set(EntryType.EPOCH_CURRENT, uint64ToBuffer(2n));
+    unsigned.set(EntryType.EPOCH + '1', confirmed);
+    unsigned.set(EntryType.EPOCH + '2', pending);
+    Object.defineProperty(base.system, 'indexers', { get() { throw new Error('Unexpected indexer read'); } });
+
+    t.alike(await state.getCurrentTxv(), confirmed);
+    t.absent(view.snapshot.called, 'signed epoch issuance is independent of pending state');
+    t.ok(view.checkout.calledOnceWithExactly(7));
+    t.ok(view.checkout.firstCall.returnValue.close.calledOnce);
+    t.alike(await state.getTxvWindow(), { current: pending, previous: confirmed });
+    t.ok(view.snapshot.firstCall.returnValue.close.calledOnce);
+
+    unsigned.delete(EntryType.EPOCH + '1');
+    await t.exception(() => state.getTxvWindow(), /Invalid TXV window/);
+    t.ok(view.snapshot.lastCall.returnValue.close.calledOnce);
+    signed.delete(EntryType.EPOCH + '1');
+    await t.exception(() => state.getCurrentTxv(), /Invalid current TXV/);
+    t.ok(view.checkout.lastCall.returnValue.close.calledOnce);
+});
+
+test('StateApi propagates a malformed pending genesis and closes both TXV snapshots', async t => {
+    const { state, view, unsigned } = createStateApi();
+    unsigned.set(EntryType.EPOCH_CURRENT, uint64ToBuffer(0n));
+
+    await t.exception(() => state.getCurrentTxv(), /Invalid TXV window/);
+    t.ok(view.checkout.firstCall.returnValue.close.calledOnce);
+    t.ok(view.snapshot.firstCall.returnValue.close.calledOnce);
+});
+
+test('StateApi blocks checked publication if the TXV window is unavailable', async t => {
+    const { state, base, view, unsigned } = createStateApi();
+    unsigned.set(EntryType.EPOCH_CURRENT, uint64ToBuffer(1n));
+    base.append = sinon.stub();
+
+    await t.exception(() => state.appendWithProofOfPublication(
+        [b4a.from('tx')], ['aa'.repeat(32)], { checkTxv: true }
+    ), /Invalid TXV window/);
+    t.absent(base.append.called);
+    t.ok(view.snapshot.firstCall.returnValue.close.calledOnce);
 });
 
 test('StateApi polls unsigned state until the transaction arrives or its deadline expires', async t => {

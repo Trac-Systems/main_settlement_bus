@@ -222,7 +222,7 @@ new IndexerSequenceStateInvalidScenario({
     buildValidPayload: buildBootstrapDeploymentPayload,
     assertStateUnchanged: (t, context, _valid, invalidPayload) =>
         assertBootstrapDeploymentFailureState(t, context, { payload: invalidPayload }),
-    expectedLogs: ['Indexer sequence state is invalid.']
+    expectedLogs: ['Invalid transaction validity state.']
 }).performScenario();
 
 new TransactionValidityMismatchScenario({

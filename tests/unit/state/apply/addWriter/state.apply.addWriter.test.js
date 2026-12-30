@@ -176,7 +176,7 @@ new IndexerSequenceStateInvalidScenario({
     buildValidPayload: buildAddWriterPayload,
     assertStateUnchanged: (t, context) =>
         assertAddWriterFailureState(t, context, { skipSync: true }),
-    expectedLogs: ['Indexer sequence state is invalid.']
+    expectedLogs: ['Invalid transaction validity state.']
 }).performScenario();
 
 new TransactionValidityMismatchScenario({

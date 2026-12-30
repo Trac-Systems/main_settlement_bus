@@ -4,7 +4,6 @@ import { safeEncodeApplyOperation } from '../../../../../src/codecs/apply/applyO
 import { deriveIndexerSequenceState, eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
 import { safeDecodeApplyOperation } from '../../../../../src/codecs/apply/applyOperationCodec.js';
 import nodeEntryUtils, { ZERO_LICENSE } from '../../../../../src/core/state/utils/nodeEntry.js';
-import lengthEntryUtils from '../../../../../src/core/state/utils/lengthEntry.js';
 import addressUtils from '../../../../../src/core/state/utils/address.js';
 import { EntryType } from '../../../../../src/utils/constants.js';
 import {
@@ -58,8 +57,7 @@ export async function promotePeerToWriter(
     {
         readerPeer = selectWriterPeer(context),
         validatorPeer = context.adminBootstrap,
-        writerKeyBuffer = null,
-        expectedWriterIndex = null
+        writerKeyBuffer = null
     } = {}
 ) {
     if (!readerPeer) {
@@ -79,18 +77,12 @@ export async function promotePeerToWriter(
     await validatorPeer.base.update();
     await eventFlush();
 
-    const assertOptions = {
+    await assertAddWriterSuccessState(t, context, {
         readerPeer,
         validatorPeer,
         writerKeyBuffer,
         payload
-    };
-
-    if (typeof expectedWriterIndex === 'number') {
-        assertOptions.expectedWriterIndex = expectedWriterIndex;
-    }
-
-    await assertAddWriterSuccessState(t, context, assertOptions);
+    });
 
     return payload;
 }
@@ -198,7 +190,6 @@ export async function assertAddWriterSuccessState(
         writerInitialBalance = context.addWriterScenario?.writerInitialBalance,
         validatorBalanceBefore = null,
         payload = null,
-        expectedWriterIndex = 1,
         skipSync = false,
         writerKeyBuffer = null
     } = {}
@@ -225,7 +216,7 @@ export async function assertAddWriterSuccessState(
         expectedStakedBalance: expectedStaked
     });
 
-    await assertWriterRegistry(t, validatorPeer.base, writerAddressBuffer, writingKeyHex, expectedWriterIndex);
+    await assertWriterRegistry(t, validatorPeer.base, writerAddressBuffer, writingKeyHex);
 
     if (validatorBalanceBefore) {
         await assertValidatorReward(t, validatorPeer, validatorBalanceBefore);
@@ -312,22 +303,13 @@ export async function assertAddWriterFailureState(
     }
 }
 
-async function assertWriterRegistry(t, base, addressBuffer, writingKeyHex, expectedWriterIndex) {
+async function assertWriterRegistry(t, base, addressBuffer, writingKeyHex) {
     const registryEntry = await base.view.get(EntryType.WRITER_ADDRESS + writingKeyHex);
     t.ok(registryEntry, 'writer registry entry exists');
     t.ok(
         b4a.equals(registryEntry.value, addressBuffer),
         'writer registry links writing key to node address'
     );
-
-    const writersLengthEntry = await base.view.get(EntryType.WRITERS_LENGTH);
-    t.ok(writersLengthEntry, 'writers length entry exists');
-    const writersLength = lengthEntryUtils.decodeBE(writersLengthEntry.value);
-    t.is(writersLength, expectedWriterIndex + 1, 'writers length increments');
-
-    const indexEntry = await base.view.get(`${EntryType.WRITERS_INDEX}${expectedWriterIndex}`);
-    t.ok(indexEntry, 'writers index entry stored');
-    t.ok(b4a.equals(indexEntry.value, addressBuffer), 'writer index stores node address');
 }
 
 export async function assertValidatorReward(t, validatorPeer, validatorBalanceBefore) {

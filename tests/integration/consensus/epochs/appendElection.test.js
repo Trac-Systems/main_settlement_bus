@@ -141,6 +141,7 @@ for (const fastForward of [false, true]) {
         const { network, first, online, gate, finished, commitReplacement } = await disconnectElectedAppender(t, 3);
         const { state } = first;
         const { base } = state;
+        const genesis = await state.getEpoch(0n);
         const events = [];
         state.on(CustomEventType.EPOCH_CREATED, ({ epoch, proposerAddress }) => {
             events.push([epoch.readBigUInt64BE(), proposerAddress]);
@@ -148,6 +149,9 @@ for (const fastForward of [false, true]) {
         gate.resolve();
         await waitFor('local unsigned epoch', async () => finished() && await state.getCurrentEpochUnsigned() === 1n);
         t.is(await state.getCurrentEpoch(), 0n);
+        const pending = await state.getTxvWindow();
+        t.alike(pending.previous, genesis);
+        t.alike(await state.getCurrentTxv(), genesis, 'signers never receive the unconfirmed proposal hash');
         t.alike(events, []);
         const successor = await commitReplacement();
         const forwarded = sinon.spy();
@@ -167,6 +171,10 @@ for (const fastForward of [false, true]) {
             if (fastForward) base.resume();
         }
         await assertSignedEpoch(t, network);
+        const committed = await state.getEpoch(1n);
+        t.absent(b4a.equals(committed, pending.current), 'the replacement has a different proof hash');
+        t.alike(await state.getCurrentTxv(), committed);
+        t.alike(await state.getTxvWindow(), { current: committed, previous: genesis });
         t.is(forwarded.called, fastForward);
         await waitFor('signed epoch notification', () => events.length > 0);
         await state.handleViewUpdate();

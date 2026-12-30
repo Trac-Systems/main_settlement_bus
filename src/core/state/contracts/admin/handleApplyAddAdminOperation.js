@@ -8,6 +8,7 @@ import nodeEntryUtils from '../../utils/nodeEntry.js';
 import nodeRoleUtils from '../../utils/roles.js';
 import { putChange } from '../ApplyChanges.js';
 
+/** @param {import('../SharedApply.js').SharedApplyBase} baseState */
 export const handleApplyAddAdminOperation = baseState => class extends baseState {
 
     /** @returns {Promise<import('../SharedApply.js').PreparedOperation>} */
@@ -66,14 +67,8 @@ export const handleApplyAddAdminOperation = baseState => class extends baseState
         }
 
         // verify tx validity - prevent deferred execution attack
-        const indexersSequenceState = await this._getIndexerSequenceStateApply(base);
-        if (indexersSequenceState === null) {
-            return this._failApply("Indexer sequence state is invalid.");
-        }
-
-        if (!b4a.equals(op.cao.txv, indexersSequenceState)) {
-            return this._failApply("Transaction was not executed.");
-        }
+        const txvFailure = await this._validateTxvApply(op.cao.txv, batch, base);
+        if (txvFailure) return txvFailure;
 
         const writerKeyHex = op.cao.iw.toString('hex');
         const registeredOwner = await this._getRegisteredWriterKeyApply(batch, writerKeyHex);
@@ -107,18 +102,12 @@ export const handleApplyAddAdminOperation = baseState => class extends baseState
             return this._failApply("Failed to create admin entry.");
         }
 
-        const writersIndex = await this._updateWritersIndex(batch);
-        if (writersIndex === null) return this._failApply("Cannot increment the writer count.");
-        const { length, incrementedLength } = writersIndex;
-
         // The bootstrap writer is already a member of Autobase.
         const changes = [
             putChange(EntryType.LICENSE_COUNT, license.value),
             putChange(EntryType.LICENSE_INDEX + license.id, adminAddressBuffer),
             putChange(adminAddressString, initializedNodeEntry),
             putChange(EntryType.WRITER_ADDRESS + writerKeyHex, adminAddressBuffer),
-            putChange(EntryType.WRITERS_INDEX + length, adminAddressBuffer),
-            putChange(EntryType.WRITERS_LENGTH, incrementedLength),
             putChange(EntryType.ADMIN, newAdminEntry),
             putChange(EntryType.INITIALIZATION, safeWriteUInt32BE(1)),
             putChange(txHashHexString, node.value)

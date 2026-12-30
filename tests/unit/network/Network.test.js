@@ -58,7 +58,7 @@ function createMockConnection(publicKeyHex, { withProtocolSession = true, withCo
     };
 }
 
-async function loadNetwork({ isIndexer = false, currentEpoch = null, indexerCount = 0, walletAddress = 'trac_test', state: providedState = null } = {}) {
+async function loadNetwork({ isIndexer = false, currentEpoch = null, indexerCount = 0, walletAddress = 'trac_test', state: providedState = null, open = true } = {}) {
     const { default: esmock } = await import('esmock');
     let swarmInstance = null;
     let validatorConnectionManagerInstance = null;
@@ -312,7 +312,7 @@ async function loadNetwork({ isIndexer = false, currentEpoch = null, indexerCoun
     state.getCurrentEpoch = async () => currentEpoch;
     state.isAdminAddress = async () => false;
     const network = new Network(state, store, config, wallet);
-    await network.ready()
+    if (open) await network.ready();
 
     return {
         network,
@@ -335,6 +335,54 @@ if (isBareRuntime) {
         t.pass('skipped in Bare because esmock depends on node:module');
     });
 } else {
+    test('Network releases partially opened resources if startup fails after creating the swarm', async t => {
+        const { network, state, epochAppenderSelector } = await loadNetwork({ open: false });
+        const failure = new Error('Unable to read membership');
+        let swarm;
+        state.indexerCount = async () => {
+            swarm = network.swarm;
+            throw failure;
+        };
+        t.is(await network.ready().catch(error => error), failure, 'preserves the startup error');
+        await network.close();
+        t.ok(epochAppenderSelector.close.calledOnce);
+        t.ok(swarm.destroy.calledOnce);
+    });
+
+    test('Network releases remaining resources when the epoch coordinator fails to close', async t => {
+        const { network, epochCoordinatorServiceInstance, epochAppenderSelector, swarmInstance,
+            validatorConnectionManagerInstance, indexerConnectionManagerInstance } = await loadNetwork();
+        const failure = new Error('Failed to close VDF service');
+        sinon.stub(epochCoordinatorServiceInstance, 'close').rejects(failure);
+        const pool = sinon.spy(network.transactionPoolService, 'stop');
+        const observer = sinon.spy(network.validatorObserverService, 'stop');
+        const indexers = sinon.spy(indexerConnectionManagerInstance, 'close');
+        const validators = sinon.spy(validatorConnectionManagerInstance, 'close');
+
+        t.is(await network.close().catch(error => error), failure, 'returns the coordinator error');
+        t.ok(epochAppenderSelector.close.calledOnce, 'closes the selector');
+        t.ok(pool.calledOnce, 'stops the transaction pool');
+        t.ok(observer.calledOnce, 'stops the validator observer');
+        t.ok(indexers.calledOnce, 'closes the indexer manager');
+        t.ok(validators.calledOnce, 'closes the validator manager');
+        t.ok(swarmInstance.destroy.calledOnce, 'destroys the swarm');
+        t.is(network.swarm, null);
+    });
+
+    test('Network preserves the first close error across synchronous and asynchronous failures', async t => {
+        const { network, validatorPendingRequestServiceInstance, indexerPendingRequestServiceInstance,
+            indexerConnectionManagerInstance, validatorConnectionManagerInstance, swarmInstance } = await loadNetwork();
+        const failure = new Error('Failed to close pending requests');
+        const pending = sinon.stub(validatorPendingRequestServiceInstance, 'close').throws(failure);
+        const indexerRequests = sinon.spy(indexerPendingRequestServiceInstance, 'close');
+        const indexers = sinon.stub(indexerConnectionManagerInstance, 'close').rejects(new Error('Indexer close failed'));
+        const validators = sinon.spy(validatorConnectionManagerInstance, 'close');
+
+        t.is(await network.close().catch(error => error), failure);
+        await t.execution(() => sinon.assert.callOrder(pending, indexerRequests, indexers, validators, swarmInstance.destroy));
+        t.ok(swarmInstance.destroy.calledOnce);
+    });
+
     test('Network rejoins a retained peer without explicit retries', async t => {
         const { network, swarmInstance } = await loadNetwork();
         t.teardown(() => network.close());
