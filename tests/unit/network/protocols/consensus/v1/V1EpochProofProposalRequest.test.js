@@ -3,6 +3,7 @@ import b4a from 'b4a';
 import {WalletProvider} from 'trac-wallet';
 import tracCryptoApi from 'trac-crypto-api';
 import {solveWesolowski} from '@tracsystems/trac-vdf';
+import {VDFVerifier} from '../../../../../../src/core/consensus/services/VDFVerifier.js';
 
 import ConsensusMessageBuilder from '../../../../../../src/messages/consensus/v1/ConsensusMessageBuilder.js';
 import V1EpochProofProposalRequest from '../../../../../../src/core/network/protocols/consensus/v1/validators/V1EpochProofProposalRequest.js';
@@ -46,7 +47,9 @@ function createState({
     isIndexer = true,
     localIsIndexer = true
 } = {}) {
+    const verifier = new VDFVerifier();
     return {
+        verifyProposalVdf: (...args) => verifier.verify(...args),
         requireCurrentEpoch: async () => currentEpoch,
         requireEpoch: async () => currentEpochHash,
         requireSignedConsensusConfig: async () => ({
@@ -187,7 +190,7 @@ test('V1EpochProofProposalRequest validates proof proposal signature', async t =
     );
     await validator.validate(payload, {remotePublicKey: wallet.publicKey});
 
-    t.is(currentEpochReads, 1);
+    t.is(currentEpochReads, 2, 'rejects a stale epoch after waiting for the verifier');
     t.is(vdfParamsReads, 2, 'checks signed config before and after asynchronous validation');
     t.pass();
 });
@@ -340,17 +343,40 @@ test('V1EpochProofProposalRequest rejects invalid VDF proof', async t => {
     );
 });
 
+test('V1EpochProofProposalRequest checks the signed epoch again after verification', async t => {
+    const wallet = await createWallet();
+    const payload = await buildProofProposalPayload(wallet);
+    const state = createState();
+    state.verifyProposalVdf = async () => {
+        state.requireCurrentEpoch = async () => 1n;
+        return true;
+    };
+    const validator = new V1EpochProofProposalRequest(config, state);
+    await assertProtocolError(t, () => validator.validate(payload, {remotePublicKey: wallet.publicKey}),
+        ConsensusResultCode.EPOCH_INVALID);
+});
+
+test('V1EpochProofProposalRequest treats a missing verifier result as a local error', async t => {
+    const wallet = await createWallet();
+    const payload = await buildProofProposalPayload(wallet);
+    const state = createState();
+    const validator = new V1EpochProofProposalRequest(config, state);
+    for (const result of [null, undefined, 'true', 'false', 0]) {
+        state.verifyProposalVdf = async () => result;
+        await assertProtocolError(t, () => validator.validate(payload, {remotePublicKey: wallet.publicKey}),
+            ConsensusResultCode.UNEXPECTED_ERROR);
+    }
+});
+
 if (typeof globalThis.Bare === 'undefined') {
     test('V1EpochProofProposalRequest accepts a valid proposal for the same epoch after a WASM trap (#1029)', async t => {
-        const {default: esmock} = await import('esmock');
         const {vdf, wasm} = await loadIsolatedVdf();
-        const {default: Validator} = await esmock.strict(
-            '../../../../../../src/core/network/protocols/consensus/v1/validators/V1EpochProofProposalRequest.js',
-            {'@tracsystems/trac-vdf': vdf}
-        );
         const wallet = await createWallet();
         const payload = await buildProofProposalPayload(wallet);
-        const validator = new Validator(config, createState());
+        const validator = new V1EpochProofProposalRequest(config, {
+            ...createState(),
+            verifyProposalVdf: vdf.verifyWesolowski,
+        });
         const validate = () => validator.validate(payload, {remotePublicKey: wallet.publicKey});
 
         t.is(await validate(), true, 'the signed proposal is valid before the trap');
@@ -359,7 +385,7 @@ if (typeof globalThis.Bare === 'undefined') {
         failed._vdf_verify_wesolowski = () => {
             throw new globalThis.WebAssembly.RuntimeError('simulated verifier trap');
         };
-        await assertProtocolError(t, validate, ConsensusResultCode.VDF_PROOF_INVALID);
+        await assertProtocolError(t, validate, ConsensusResultCode.UNEXPECTED_ERROR);
         t.is(await validate(), true, 'the same validator accepts the proof without a restart');
         t.not(wasm.current, failed, 'the failed WASM instance was replaced');
     });

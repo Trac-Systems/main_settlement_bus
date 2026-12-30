@@ -3,7 +3,6 @@ import { V1ConsensusProtocolError } from "../V1ConsensusProtocolError.js";
 import { ConsensusResultCode } from "../../../../../../utils/constants.js";
 import { uint16ToBuffer } from "../../../../../../utils/buffer.js";
 import b4a from "b4a";
-import { verifyWesolowski } from '@tracsystems/trac-vdf';
 
 class V1EpochProofProposalRequest extends V1BaseConsensusOperation {
 
@@ -13,7 +12,7 @@ class V1EpochProofProposalRequest extends V1BaseConsensusOperation {
      * @param {Config} config Application configuration used by base validation
      * and network identity checks.
      * @param {State} state Ledger state. It must expose `requireCurrentEpoch()`,
-     * `requireEpoch(epoch)`, `requireSignedConsensusConfig()`, and `isIndexerAddress(address)`.
+     * `requireEpoch(epoch)`, `requireSignedConsensusConfig()`, `verifyProposalVdf()`, and `isIndexerAddress(address)`.
      * @throws {Error} When consensus schemas cannot be initialized from the configuration.
      */
     constructor(config, state) {
@@ -49,8 +48,11 @@ class V1EpochProofProposalRequest extends V1BaseConsensusOperation {
             await this.validatePreviousEpochRecordHash(payload.proof_proposal, currentEpoch);
             await this.validateProofProposalVdfProof(payload.proof_proposal);
 
-            // The signed config may have changed during VDF verification.
+            // The proof may have waited in the proposal queue while the ledger advanced.
             await this.validateProofProposalConfig(payload.proof_proposal);
+            await this.validateAddressIsIndexer(connection.remotePublicKey);
+            this.validateIncomingEpoch(payload.proof_proposal, await this._state.requireCurrentEpoch());
+            this.validateLocalNodeIsIndexer();
             return true;
         });
     }
@@ -70,24 +72,17 @@ class V1EpochProofProposalRequest extends V1BaseConsensusOperation {
         const difficulty = proofProposal.difficulty.readUInt32BE(0);
         const discriminantBitSize = proofProposal.discriminant_bit_size.readUInt16BE(0);
 
-        let verified = false;
-        try {
-            verified = await verifyWesolowski(
-                challengeData,
-                difficulty,
-                proofProposal.proof,
-                discriminantBitSize
-            );
-        } catch {
-            verified = false;
-        }
-
-        if (!verified) {
+        // validateAsProtocolError maps local verification failures to UNEXPECTED_ERROR.
+        const verified = await this._state.verifyProposalVdf(
+            challengeData, difficulty, proofProposal.proof, discriminantBitSize
+        );
+        if (verified === false) {
             throw new V1ConsensusProtocolError(
                 ConsensusResultCode.VDF_PROOF_INVALID,
                 'VDF proof is invalid.'
             );
         }
+        if (verified !== true) throw new Error('Missing VDF verification result');
     }
 
     /**

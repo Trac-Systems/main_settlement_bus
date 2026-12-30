@@ -12,13 +12,15 @@ test('validation completing after an epoch is signed cannot delay the next epoch
     const validationEntered = network.deferred();
     const resumeValidation = network.deferred();
     const validationCompleted = network.deferred();
-    const verify = V1EpochProofProposalRequest.prototype.validateProofProposalVdfProof;
-    const validation = sinon.stub(V1EpochProofProposalRequest.prototype, 'validateProofProposalVdfProof').callsFake(async function (proposal) {
-        await verify.call(this, proposal);
-        if (this._state === peer.state && proposal.epoch.readBigUInt64BE() === 1n) {
+    // Hold delivery of an already validated result, after the final signed epoch check.
+    const validate = V1EpochProofProposalRequest.prototype.validate;
+    const validation = sinon.stub(V1EpochProofProposalRequest.prototype, 'validate').callsFake(async function (payload, connection) {
+        const result = await validate.call(this, payload, connection);
+        if (this._state === peer.state && payload.proof_proposal.epoch.readBigUInt64BE() === 1n) {
             validationEntered.resolve();
             await resumeValidation.promise;
         }
+        return result;
     });
     t.teardown(() => validation.restore());
     function onValidated(event) {
