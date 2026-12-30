@@ -1,7 +1,9 @@
 import ReadyResource from 'ready-resource';
 import Autobase from 'autobase';
+import { HardforkManager } from '../hardfork/HardforkManager.js';
+import { releases } from '../hardfork/forks/index.js';
 import Hyperbee from 'hyperbee';
-import { ACK_INTERVAL, AUTOBASE_VALUE_ENCODING, EventType, HYPERBEE_KEY_ENCODING, HYPERBEE_VALUE_ENCODING, TRAC_NAMESPACE } from '../../utils/constants.js';
+import { ACK_INTERVAL, AUTOBASE_VALUE_ENCODING, CustomEventType, EventType, HYPERBEE_KEY_ENCODING, HYPERBEE_VALUE_ENCODING, TRAC_NAMESPACE } from '../../utils/constants.js';
 import { sleep } from '../../utils/helpers.js';
 import StateValidationSchema from './validators/StateValidationSchema.js';
 import PQueue from 'p-queue';
@@ -31,7 +33,14 @@ import { handleApplyHtlcLockOperation } from './contracts/htlc/handleApplyHtlcLo
 import { handleApplyHtlcClaimOperation } from './contracts/htlc/handleApplyHtlcClaimOperation.js';
 import { handleApplyHtlcRefundOperation } from './contracts/htlc/handleApplyHtlcRefundOperation.js';
 
-// TODO: _addWriter, _removeWriter, _transfer, _transferFeeTxOperation need to receive actor node entries as buffers.
+/**
+ * Only the composed State exposes both sets of methods.
+ * @typedef {ReturnType<typeof stateApi>['prototype']} StateApiMethods
+ * @typedef {ReturnType<typeof applyDispatcher>['prototype']} StateApplyMethods
+ */
+
+// TODO: _transfer and _transferFeeTxOperation need to receive actor node entries as buffers.
+/** @type {new (...args: any[]) => StateApiMethods & StateApplyMethods} */
 const StateBase = [
     stateApi,
     sharedApply,
@@ -60,6 +69,7 @@ const StateBase = [
 class State extends StateBase {
     _writeQueue = new PQueue({ concurrency: 1 });
     _base;
+    _hardforkManager;
     _bee;
     _store;
     _writingKey;
@@ -68,7 +78,17 @@ class State extends StateBase {
     _stateValidationSchema;
     _activeWriterCountCache = new Map();
     _stateEventQueue = new StateEventQueue();
-    _viewUpdateListener;
+    _viewUpdateListener = () => {
+        this.handleViewUpdate().catch(error => {
+            if (!this.closing) console.error('Failed to read signed state events', error);
+        });
+    };
+    _fastForwardListener = () => {
+        this._stateEventQueue.fastForward(this.getSignedLength());
+        this._viewUpdateListener();
+        this._localIndexerUpdate();
+    };
+    _localIndexerUpdate = () => this._emitEvent(CustomEventType.LOCAL_INDEXER_UPDATE);
     _confirmationWatch = null;
 
     /**
@@ -84,16 +104,17 @@ class State extends StateBase {
         this._store = store;
 
         this._stateValidationSchema = new StateValidationSchema(config);
-        this._viewUpdateListener = this.handleViewUpdate.bind(this);
+        this._hardforkManager = new HardforkManager(config, releases);
         this._base = new Autobase(this._store, this._config.bootstrap, {
             ackInterval: ACK_INTERVAL,
             valueEncoding: AUTOBASE_VALUE_ENCODING,
             bigBatches: false,
             optimistic: false,
-            fastForward: true,
+            fastForward: !this._hardforkManager.enabled,
             open: this._setupHyperbee.bind(this),
             apply: this.applyHandler,
         })
+        if (this._hardforkManager.enabled) this._base.pause();
     }
 
     get base() {
@@ -109,19 +130,28 @@ class State extends StateBase {
     }
 
     get applyHandler() {
-        return this._apply.bind(this);
+        return this._hardforkManager.wrapApply(this._apply.bind(this));
     }
 
     async _open() {
         console.log("State initialization...")
         await this._base.ready();
+        try {
+            await this._hardforkManager.initialize(this._base);
+        } catch (error) {
+            await this._base.close();
+            throw error;
+        }
         this._writingKey = this._base.local.key;
 
         // Catch-up events describe state which is already available at startup.
-        this._stateEventQueue.clear();
+        this._stateEventQueue.clear(this.getSignedLength());
         this._base.on('update', this._viewUpdateListener);
         await this._listeners()
-        this._confirmationWatch = new ConfirmationWatch(this._base, { timeout: this._config.confirmationStallTimeout });
+        this._confirmationWatch = new ConfirmationWatch(this._base, {
+            timeout: this._config.confirmationStallTimeout,
+            writeQueue: this._hardforkManager.enabled ? this._writeQueue : null
+        });
         this._confirmationWatch.start();
     }
 
@@ -130,6 +160,7 @@ class State extends StateBase {
         this._confirmationWatch?.stop();
 
         this._base.off('update', this._viewUpdateListener);
+        this._base.off(EventType.FAST_FORWARD, this._fastForwardListener);
         this._stateEventQueue.clear();
         this.removeAllListeners();
 
@@ -156,13 +187,16 @@ class State extends StateBase {
     async _listeners() {
         this._base.on(EventType.IS_INDEXER, () => {
             console.log("Current node is an indexer");
+            this._localIndexerUpdate();
         });
 
-        this._base.on(EventType.IS_NON_INDEXER, async () => {
-            // Prevent further actions if closing is in progress
-            // The reason is that getNodeEntry is async and may cause issues if we will access state after closing
+        this._base.on(EventType.IS_NON_INDEXER, () => {
             console.log("Current node is not an indexer anymore");
+            this._localIndexerUpdate();
         });
+
+        // A fast-forward can skip both membership and genesis operations in apply.
+        this._base.on(EventType.FAST_FORWARD, this._fastForwardListener);
 
         this._base.on(EventType.WRITABLE, async () => {
             console.log("Current node is writable");

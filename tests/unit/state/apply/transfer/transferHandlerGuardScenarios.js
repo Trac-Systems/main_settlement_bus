@@ -1,22 +1,29 @@
-import { createTransferHandlerGuardBypassScenario } from './transferScenarioHelpers.js';
+import test from 'brittle';
+import sinon from 'sinon';
+import { Status } from '../../../../../src/core/state/utils/transaction.js';
+import { prepareOperation } from '../common/prepareOperation.js';
+import { setupTransferScenario, buildTransferPayload } from './transferScenarioHelpers.js';
 
-/**
- * Covers handler-level guards that react to null entries returned from #transfer.
- * These are purely handler guards, not transfer arithmetic failures.
- */
 export default function transferHandlerGuardScenarios() {
-    createTransferHandlerGuardBypassScenario({
-        title: 'State.apply transfer rejects payloads when sender entry from transfer result is null',
-        logMessage: 'Invalid sender entry.'
-    }).performScenario();
-
-    createTransferHandlerGuardBypassScenario({
-        title: 'State.apply transfer rejects payloads when validator entry from transfer result is null',
-        logMessage: 'Invalid validator entry.'
-    }).performScenario();
-
-    createTransferHandlerGuardBypassScenario({
-        title: 'State.apply transfer rejects payloads when recipient entry from transfer result is null',
-        logMessage: 'Invalid recipient entry.'
-    }).performScenario();
+    for (const [field, reason] of [
+        ['senderEntry', 'Invalid sender entry.'],
+        ['validatorEntry', 'Invalid validator entry.'],
+        ['recipientEntry', 'Invalid recipient entry.']
+    ]) {
+        test(`TRANSFER discards every write when the result lacks ${field}`, async t => {
+            const context = await setupTransferScenario(t);
+            const { validatorPeer } = context.transferScenario;
+            const { state } = validatorPeer;
+            const payload = await buildTransferPayload(context);
+            const original = state._transfer.bind(state);
+            const transfer = sinon.stub(state, '_transfer').callsFake(async (...args) => ({
+                ...await original(...args), [field]: null
+            }));
+            try {
+                t.alike(await prepareOperation(validatorPeer, payload), { status: Status.FAILURE, changes: [], reason });
+            } finally {
+                transfer.restore();
+            }
+        });
+    }
 }

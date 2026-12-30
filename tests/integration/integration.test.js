@@ -13,8 +13,11 @@
  */
 
 import { test } from 'brittle';
+import './addWriterRetry.test.js';
 import './validatorSelection.test.js';
 import './publicationProof.test.js';
+import './hardfork.test.js';
+import './hardforkTxv.test.js';
 import sinon from 'sinon';
 import { createStores, createBase, defaultOpenHyperbeeView } from '../helpers/autobaseTestHelpers.js';
 import { setupStateNetwork } from '../helpers/StateNetworkFactory.js';

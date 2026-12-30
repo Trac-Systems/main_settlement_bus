@@ -120,7 +120,7 @@ new IndexerSequenceStateInvalidScenario({
     setupScenario: setupAddAdminScenario,
     buildValidPayload: buildAddAdminRequesterPayload,
     assertStateUnchanged: (t, context) => assertAddAdminRequesterFailureStateLocal(t, context),
-    expectedLogs: ['Indexer sequence state is invalid.']
+    expectedLogs: ['Invalid transaction validity state.']
 }).performScenario();
 
 new TransactionValidityMismatchScenario({

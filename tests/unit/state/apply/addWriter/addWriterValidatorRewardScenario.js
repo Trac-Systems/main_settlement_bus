@@ -42,8 +42,7 @@ export default function addWriterValidatorRewardScenario() {
                 validatorPeer: adminPeer,
                 writerInitialBalance: context.addWriterScenario?.writerInitialBalance,
                 validatorBalanceBefore: adminBalanceBefore,
-                payload: firstAddPayload,
-                expectedWriterIndex: 1
+                payload: firstAddPayload
             });
 
             const writerBalanceBeforeReward = await readNodeBalanceBuffer(firstWriterPeer);
@@ -62,8 +61,7 @@ export default function addWriterValidatorRewardScenario() {
                 writerInitialBalance:
 					context.addWriterScenario?.writerInitialBalance ?? defaultWriterFunding,
                 validatorBalanceBefore: writerBalanceBeforeReward,
-                payload: secondAddPayload,
-                expectedWriterIndex: 2
+                payload: secondAddPayload
             });
         }
     );

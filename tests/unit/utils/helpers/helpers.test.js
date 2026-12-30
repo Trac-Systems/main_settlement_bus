@@ -8,4 +8,4 @@ async function runMsgUtilsTests() {
     test.resume();
 }
 
-runMsgUtilsTests();
+await runMsgUtilsTests();

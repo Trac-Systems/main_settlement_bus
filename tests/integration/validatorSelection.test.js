@@ -1,6 +1,9 @@
 import test from 'brittle';
+import b4a from 'b4a';
 import createTestnet from 'hyperdht/testnet.js';
 import Network from '../../src/core/network/Network.js';
+import { getResultCode } from '../../src/core/network/protocols/validators/v1/V1ProtocolError.js';
+import { NetworkResultCode } from '../../src/utils/constants.js';
 import { createConfig, ENV } from '../../src/config/env.js';
 import { createConsensusNetwork, waitFor } from './consensus/helpers/consensusNetwork.js';
 import { applyStateMessageFactory } from '../../src/messages/state/applyStateMessageFactory.js';
@@ -56,9 +59,20 @@ test('validator selection follows writer promotions in a local three-indexer, on
         t.absent(admin.network.validatorConnectionManager.connected(peer.wallet.publicKey),
             'promoted indexer is removed from the validator pool');
     }
+    // Send directly over V1 so the remote validator checks the out-of-window TXV.
+    const manager = admin.network.validatorConnectionManager;
+    const connection = manager.getConnection(validator.wallet.publicKey);
+    const expired = await applyStateMessageFactory(admin.wallet, admin.config)
+        .buildPartialTransferOperationMessage(admin.wallet.address, admin.wallet.address,
+            $TNK(1n), b4a.alloc(32, 99), 'json');
+    const rejection = await admin.network.validatorMessageOrchestrator.send(expired).catch(error => error);
+    t.is(getResultCode(rejection), NetworkResultCode.RESULT_CODE_TX_EXPIRED, 'V1 preserves the expiry code');
+    t.is(manager.getConnection(validator.wallet.publicKey), connection, 'expiry keeps the validator connected');
+    t.is(await admin.state.getSigned(expired.tro.tx), null, 'the expired transfer was not published');
+
     for (let i = 0; i < 6; i++) {
         const sender = i % 2 === 0 ? admin : validator;
-        const validity = await sender.state.getIndexerSequenceState();
+        const validity = await sender.state.getCurrentTxv();
         const message = await applyStateMessageFactory(sender.wallet, sender.config)
             .buildPartialTransferOperationMessage(sender.wallet.address, sender.wallet.address,
                 $TNK(1n), validity, 'json');

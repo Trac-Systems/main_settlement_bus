@@ -18,6 +18,7 @@ import {
 } from '../../utils/constants.js';
 import { addressToBuffer, bufferToAddress, isAddressValid } from '../../core/state/utils/address.js';
 import {
+    createValidatorSigningMessage,
     isAdminControl,
     isBalanceInitialization,
     isHtlc,
@@ -729,7 +730,7 @@ class ApplyStateMessageBuilder {
                     [this.#incomingNonce, 'Incoming nonce'],
                     [this.#incomingSignature, 'Incoming signature']
                 ]);
-                msg = createMessage(
+                msg = createValidatorSigningMessage(
                     this.#config.networkId,
                     this.#txHash,
                     nonce,
@@ -755,7 +756,7 @@ class ApplyStateMessageBuilder {
                     }
                     this.#validateHtlcLockSignatures(this.#txHash, this.#incomingSignature);
                 }
-                msg = createMessage(
+                msg = createValidatorSigningMessage(
                     this.#config.networkId,
                     this.#txHash,
                     nonce,
@@ -770,11 +771,11 @@ class ApplyStateMessageBuilder {
                     [this.#incomingNonce, 'Incoming nonce'],
                     [this.#incomingSignature, 'Incoming signature']
                 ]);
-                msg = createMessage(
+                msg = createValidatorSigningMessage(
                     this.#config.networkId,
                     this.#txHash,
                     nonce,
-                    OperationType.HTLC_REFUND
+                    this.#operationType
                 );
                 break;
             case OperationType.ADD_ADMIN:
@@ -837,7 +838,7 @@ class ApplyStateMessageBuilder {
                     [this.#incomingNonce, 'Incoming nonce'],
                     [this.#incomingSignature, 'Incoming signature']
                 ]);
-                msg = createMessage(
+                msg = createValidatorSigningMessage(
                     this.#config.networkId,
                     this.#txHash,
                     nonce,
@@ -853,7 +854,7 @@ class ApplyStateMessageBuilder {
                     [this.#incomingNonce, 'Incoming nonce'],
                     [this.#incomingSignature, 'Incoming signature']
                 ]);
-                msg = createMessage(
+                msg = createValidatorSigningMessage(
                     this.#config.networkId,
                     this.#txHash,
                     nonce,
@@ -871,7 +872,7 @@ class ApplyStateMessageBuilder {
                     [this.#externalBootstrap, 'External bootstrap'],
                     [this.#msbBootstrap, 'MSB bootstrap']
                 ]);
-                msg = createMessage(
+                msg = createValidatorSigningMessage(
                     this.#config.networkId,
                     this.#txHash,
                     nonce,
@@ -887,7 +888,7 @@ class ApplyStateMessageBuilder {
                     [this.#incomingNonce, 'Incoming nonce'],
                     [this.#incomingSignature, 'Incoming signature']
                 ]);
-                msg = createMessage(
+                msg = createValidatorSigningMessage(
                     this.#config.networkId,
                     this.#txHash,
                     nonce,

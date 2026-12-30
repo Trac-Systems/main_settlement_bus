@@ -1,5 +1,6 @@
 import ReadyResource from 'ready-resource';
 import Hyperswarm from 'hyperswarm';
+import { retryStartupDiscovery, swarmOptions } from './shared/swarmOptions.js';
 import w from 'protomux-wakeup';
 import b4a from 'b4a';
 import TransactionPoolService from './services/TransactionPoolService.js';
@@ -26,6 +27,7 @@ const wakeup = new w();
 
 class Network extends ReadyResource {
     #swarm;
+    #stopStartupDiscovery;
     #transactionPoolService;
     #validatorObserverService;
     #validatorConnectionManager;
@@ -45,6 +47,9 @@ class Network extends ReadyResource {
     #indexerMessages;
     #indexerConnectionManager;
     #stateListeners;
+    #refreshingMembership = false;
+    #membershipRefreshRequested = false;
+    #membershipRetry = null;
     #epochAppenderSelector;
     #closing = false;
 
@@ -72,9 +77,10 @@ class Network extends ReadyResource {
             [CustomEventType.CONSENSUS_PEER_BAN_REQUESTED, this.#onConsensusPeerBanRequested],
             [CustomEventType.IS_INDEXER, this.#onIndexerPromotion],
             [CustomEventType.UNWRITABLE, this.#onUnwritable],
-            [CustomEventType.IS_INDEXER, this.#onLocalIndexerPromotion],
             [CustomEventType.IS_NON_INDEXER, this.#onIndexerDemotion],
-            [CustomEventType.GENESIS_EPOCH_CREATED, this.#onGenesisEpochCreated],
+            [CustomEventType.MEMBERSHIP_RESYNC, this.#onMembershipResync],
+            [CustomEventType.LOCAL_INDEXER_UPDATE, () => this.#onLocalIndexerUpdate()],
+            [CustomEventType.GENESIS_EPOCH_CREATED, () => this.#onLocalIndexerUpdate(true)],
         ];
     }
 
@@ -103,7 +109,19 @@ class Network extends ReadyResource {
     }
 
     async _open() {
-        this.#logger.info('Network initialization...');        
+        try {
+            await this.#initialize();
+        } catch (error) {
+            // A failed ready() skips the normal close hook, even when MSB calls close().
+            await this._close().catch(closeError => {
+                this.#logger.error(`Network startup cleanup failed: ${closeError.message}`);
+            });
+            throw error;
+        }
+    }
+
+    async #initialize() {
+        this.#logger.info('Network initialization...');
 
         this.#assertCanReplicate();
         const { wallet: wrappedWallet, keyPair } = await this.#getOrGenerateWallet();
@@ -123,16 +141,7 @@ class Network extends ReadyResource {
         this.#assertCanReplicate();
         this.transactionPoolService.start();
 
-        this.#swarm = new Hyperswarm({
-            keyPair,
-            bootstrap: this.#config.dhtBootstrap,
-            maxPeers: this.#config.maxPeers,
-            maxParallel: this.#config.maxParallel,
-            maxServerConnections: this.#config.maxServerConnections,
-            maxClientConnections: this.#config.maxClientConnections,
-            randomPunchInterval: this.#config.randomPunchInterval,
-            deferRandomPunch: this.#config.deferRandomPunch
-        });
+        this.#swarm = new Hyperswarm({ keyPair, ...swarmOptions(this.#config) });
 
         this.#rateLimiter = new TransactionRateLimiterService(this.#swarm, this.#config);
         this.#validatorMessages = new ValidatorMessages(
@@ -178,38 +187,52 @@ class Network extends ReadyResource {
         this.#attachConnectionListener();
 
         this.#swarm.join(this.#config.channel, { server: true, client: true });
+        this.#stopStartupDiscovery = retryStartupDiscovery(this.#swarm, this.#config.channel, { untilConnected: true });
         this.#swarm.flush();
         this.validatorObserverService.start();
 
-        if (this.#state.isIndexer()) {
-            if (await this.#state.getCurrentEpoch() !== null) {
-                this.#epochCoordinatorService.start();
-            }
-        }
+        await this.#reconcileEpochCoordinator();
     }
 
     async _close() {
         this.#logger.info('Network: closing gracefully...');
         this.#closing = true;
-        this.#detachStateListeners();
-        await this.#epochCoordinatorService.close();
-        await this.#epochAppenderSelector.close();
-        await this.transactionPoolService.stop();
-        await sleep(100);
-        await this.#validatorObserverService.stop();
+        this.#stopStartupDiscovery?.();
+        clearTimeout(this.#membershipRetry);
 
-        this.cleanupPendingConnections();
-        this.#validatorPendingRequestService.close();
-        this.#transactionCommitService.close();
-        this.#indexerPendingRequestService.close();
-        await this.#indexerConnectionManager.close();
-        await this.#validatorConnectionManager.close()
+        // MSB closes State and Corestore next, even when a network service fails to stop.
+        let failure;
+        const attempt = async step => {
+            try {
+                await step();
+            } catch (error) {
+                failure ??= error;
+            }
+        };
+
+        await attempt(() => this.#detachStateListeners());
+        await attempt(() => this.#epochCoordinatorService?.close());
+        await attempt(() => this.#epochAppenderSelector?.close());
+        await attempt(() => this.transactionPoolService.stop());
+        await sleep(100);
+        await attempt(() => this.#validatorObserverService.stop());
+
+        await attempt(() => this.cleanupPendingConnections());
+        await attempt(() => this.#validatorPendingRequestService.close());
+        await attempt(() => this.#transactionCommitService.close());
+        await attempt(() => this.#indexerPendingRequestService.close());
+        await attempt(() => this.#indexerConnectionManager?.close());
+        await attempt(() => this.#validatorConnectionManager?.close());
+
         const swarm = this.#swarm;
         if (swarm) {
-            swarm.removeAllListeners('connection');
-            await swarm.destroy();
-            if (this.#swarm === swarm) this.#swarm = null;
+            await attempt(() => swarm.removeAllListeners('connection'));
+            await attempt(async () => {
+                await swarm.destroy();
+                if (this.#swarm === swarm) this.#swarm = null;
+            });
         }
+        if (failure) throw failure;
     }
 
     #handleConsensusSessionClosed(connection) {
@@ -246,31 +269,87 @@ class Network extends ReadyResource {
         this.disconnectValidatorPeer(publicKey, 'peer became unwritable');
     };
 
-    #onLocalIndexerPromotion = async bufferAddress => {
-        const address = tracCryptoApi.address.encode(this.#config.addressPrefix, bufferAddress);
-        if (address === this.#wallet.address) {
-            if (await this.#state.getCurrentEpoch() !== null) {
-                this.#epochCoordinatorService.start();
-            }
-        }
-    };
-
     #onIndexerDemotion = async bufferAddress => {
         const address = tracCryptoApi.address.encode(this.#config.addressPrefix, bufferAddress);
-        if (address === this.#wallet.address) {
-            await this.#epochCoordinatorService.stop();
-        } else {
-            this.#indexerConnectionManager.remove(bufferAddress);
-            const indexerCount = await this.#state.indexerCount();
-            this.#indexerConnectionManager.setMax(indexerCount - 1);
+        if (address === this.#wallet.address) return;
+        this.#indexerConnectionManager.remove(bufferAddress);
+        const indexerCount = await this.#state.indexerCount();
+        this.#indexerConnectionManager.setMax(indexerCount - 1);
+    };
+
+    // A queue overflow can omit any number of role changes. Recheck only the
+    // peers we track and coalesce additional requests while those reads run.
+    #onMembershipResync = async () => {
+        this.#membershipRefreshRequested = true;
+        if (this.#refreshingMembership || this.#closing) return;
+        this.#refreshingMembership = true;
+        clearTimeout(this.#membershipRetry);
+        try {
+            while (this.#membershipRefreshRequested && !this.#closing) {
+                this.#membershipRefreshRequested = false;
+                await this.#refreshMembership();
+            }
+        } catch (error) {
+            if (this.#closing) return;
+            this.#logger.error(`[Network] Failed to refresh signed roles: ${error.message}`);
+            this.#membershipRetry = setTimeout(this.#onMembershipResync, this.#config.connectTimeoutMs);
+            this.#membershipRetry.unref?.();
+        } finally {
+            this.#refreshingMembership = false;
         }
     };
 
-    #onGenesisEpochCreated = () => {
-        if (this.#state.isIndexer()) {
-            this.#epochCoordinatorService.start();
+    async #refreshMembership() {
+        const peers = new Set([
+            ...this.#validatorConnectionManager.connectedPeers(),
+            ...this.#indexerConnectionManager.connectedPeers(),
+            ...this.#pendingConnections.keys(),
+        ]);
+        for (const key of peers) {
+            const address = tracCryptoApi.address.encode(this.#config.addressPrefix, b4a.from(key, 'hex'));
+            const node = await this.#state.getNodeEntry(address, { update: false, timeout: 2000 });
+            if (this.#closing) return;
+            if (node?.isIndexer) {
+                if (!this.#validatorConnectionManager.exists(key) && this.#pendingConnections.get(key)?.type !== 'validator') continue;
+                // The admin indexer may also validate while the network has few writers.
+                const eligible = await this.#state.isValidatorAddress(address);
+                if (this.#closing) return;
+                if (eligible) continue;
+                this.#clearPendingConnection(key, 'validator');
+                this.#validatorConnectionManager.remove(key);
+            } else {
+                if (!node?.isWriter) this.disconnectValidatorPeer(key, 'signed writer role removed');
+                this.#clearPendingConnection(key, 'indexer');
+                this.#indexerConnectionManager.remove(key);
+            }
         }
-    };
+        const count = await this.#state.indexerCount();
+        if (this.#closing) return;
+        this.#indexerConnectionManager.setMax(Math.max(0, count - 1));
+        await this.#reconcileEpochCoordinator();
+    }
+
+    #onLocalIndexerUpdate(genesisCreated = false) {
+        this.#reconcileEpochCoordinator(genesisCreated).catch(error => {
+            if (!this.#closing) this.#logger.error(`[Network] Failed to reconcile epoch coordinator: ${error.message}`);
+        });
+    }
+
+    // Apply events can precede local membership or be skipped entirely by fast-forward.
+    async #reconcileEpochCoordinator(genesisCreated = false) {
+        if (this.closing || this.closed) return;
+        const coordinator = this.#epochCoordinatorService;
+        if (!this.#state.isIndexer()) {
+            if (coordinator.coordinationEnabled) await coordinator.stop(false);
+            return;
+        }
+        if (coordinator.coordinationEnabled) return;
+        if (!genesisCreated && await this.#state.getCurrentEpoch() === null) return;
+
+        // The role, lifecycle or scheduler may have changed during the signed read.
+        if (this.closing || !this.#state.isIndexer() || coordinator.coordinationEnabled) return;
+        await coordinator.start();
+    }
 
     #attachConnectionListener() {
         this.#swarm.prependListener('connection', async (connection) => {
@@ -391,7 +470,7 @@ class Network extends ReadyResource {
         const publicKeyHex = this.#normalizePublicKey(publicKey);
         if (!publicKeyHex) return false;
 
-        const hadPendingValidatorConnection = this.#clearPendingValidatorConnection(publicKeyHex);
+        const hadPendingValidatorConnection = this.#clearPendingConnection(publicKeyHex, 'validator');
         const isTrackedValidator = this.#validatorConnectionManager.exists(publicKeyHex);
 
         const shouldLeavePeer = hadPendingValidatorConnection || isTrackedValidator;
@@ -495,11 +574,11 @@ class Network extends ReadyResource {
         this.#indexerPendingRequestService.rejectPendingRequestsForPeer(publicKey, error);
     }
 
-    #clearPendingValidatorConnection(publicKeyHex) {
+    #clearPendingConnection(publicKeyHex, role) {
         if (!this.#pendingConnections.has(publicKeyHex)) return false;
 
         const { timeoutId, type } = this.#pendingConnections.get(publicKeyHex);
-        if (type !== 'validator') return false;
+        if (type !== role) return false;
 
         clearTimeout(timeoutId);
         this.#pendingConnections.delete(publicKeyHex);

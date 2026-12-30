@@ -16,7 +16,7 @@ class EpochCoordinatorService extends SchedulableService {
     #roundIntervalMs;
     #logger;
     #vdfServiceManager;
-    #coordinationEnabled = false;
+    #activeStart = null;
     #currentRound = null;
     #pendingRoundExecutions = new Set();
     #configReloadPromise = null;
@@ -64,7 +64,7 @@ class EpochCoordinatorService extends SchedulableService {
      */
     async _close() {
         this.#state.off(CustomEventType.CONSENSUS_CONFIG_CHANGED, this.#consensusConfigChangeListener);
-        this.#coordinationEnabled = false;
+        this.#activeStart = null;
         this.#cancelReloadDelay?.();
 
         const roundCancelled = this.#cancelCurrentRound();
@@ -79,6 +79,11 @@ class EpochCoordinatorService extends SchedulableService {
         ]);
     }
 
+    /** Includes startup and config reloads while the scheduler is temporarily stopped. */
+    get coordinationEnabled() {
+        return this.#activeStart !== null;
+    }
+
     /**
      * Opens the VDF service if needed and starts the scheduler.
      *
@@ -86,18 +91,22 @@ class EpochCoordinatorService extends SchedulableService {
      * @returns {Promise<boolean>} true when the scheduler was started
      */
     async start(initialDelayMs = this.#roundIntervalMs) {
-        if (this.isSchedulerRunning || this.closing !== null || this.closed) return false;
+        if (this.coordinationEnabled || this.closing !== null || this.closed) return false;
 
-        this.#coordinationEnabled = true;
+        // A demotion and another promotion can both happen while the VDF worker opens.
+        const start = Symbol();
+        this.#activeStart = start;
 
         try {
             await this.#openVdf();
         } catch (error) {
+            if (this.#activeStart !== start) return false;
+            this.#activeStart = null;
             this.#logger.error(`[EpochCoordinatorService] failed to initialize VDF service: ${error.message}`);
             return false;
         }
 
-        if (!this.#canStart()) return false;
+        if (this.#activeStart !== start || !this.#canStart()) return false;
         return super.start(initialDelayMs);
     }
 
@@ -108,7 +117,7 @@ class EpochCoordinatorService extends SchedulableService {
      * @returns {Promise<boolean>} true when a running scheduler was stopped
      */
     async stop(waitForCurrent = true) {
-        this.#coordinationEnabled = false;
+        this.#activeStart = null;
         this.#cancelReloadDelay?.();
         const roundCancelled = this.#cancelCurrentRound();
         const schedulerStopped = await super.stop(false);
@@ -200,7 +209,7 @@ class EpochCoordinatorService extends SchedulableService {
      * @returns {boolean}
      */
     #canStart() {
-        return this.#coordinationEnabled && this.closing === null && !this.closed;
+        return this.coordinationEnabled && this.closing === null && !this.closed;
     }
 
     /**
@@ -273,7 +282,7 @@ class EpochCoordinatorService extends SchedulableService {
      * @returns {Promise<void>}
      */
     async #reloadConfig() {
-        const shouldRestart = this.#coordinationEnabled;
+        const shouldRestart = this.coordinationEnabled;
 
         try {
             await Promise.all([

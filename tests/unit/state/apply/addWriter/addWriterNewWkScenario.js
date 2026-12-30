@@ -44,8 +44,7 @@ export default function addWriterNewWkScenario() {
             writerInitialBalance: context.addWriterScenario.writerInitialBalance,
             validatorBalanceBefore: validatorBalanceTracker,
             payload: firstAddPayload,
-            writerKeyBuffer: originalWriterKey,
-            expectedWriterIndex: 1
+            writerKeyBuffer: originalWriterKey
         });
 
         validatorBalanceTracker = advanceBalanceTracker(validatorBalanceTracker, rewardPerOperation);
@@ -103,7 +102,6 @@ export default function addWriterNewWkScenario() {
             writerInitialBalance: writerBalanceBeforeReAdd,
             validatorBalanceBefore: validatorBalanceTracker,
             payload: secondAddPayload,
-            expectedWriterIndex: 2,
             writerKeyBuffer: rotatedWriterKey
         });
 

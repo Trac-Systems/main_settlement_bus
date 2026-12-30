@@ -27,6 +27,7 @@ import {
     VDF_PROOF_BYTE_LENGTHS
 } from '../../../../../../src/utils/constants.js';
 import {config} from '../../../../../helpers/config.js';
+import {keepBareAliveForVdf, loadIsolatedVdf} from '../../../../../helpers/vdf.js';
 import {testKeyPair1, testKeyPair2} from '../../../../../fixtures/apply.fixtures.js';
 
 const TEST_VDF_PARAMS = Object.freeze({
@@ -35,13 +36,6 @@ const TEST_VDF_PARAMS = Object.freeze({
 });
 const vdfProofCache = new Map();
 const defaultPreviousEpochRecordHash = b4a.alloc(32, 1);
-
-function keepBareEventLoopAlive(t) {
-    if (typeof globalThis.Bare === 'undefined') return;
-
-    const interval = setInterval(() => {}, 100);
-    t.teardown(() => clearInterval(interval));
-}
 
 function createState({
     currentEpoch = 0n,
@@ -161,9 +155,7 @@ async function assertProtocolError(t, action, resultCode, messageIncludes) {
 }
 
 test('V1EpochProofProposalRequest validates proof proposal signature', async t => {
-    // Bare does not track Emscripten's cold asynchronous WASM initialization
-    // as an active event-loop handle, so Brittle can otherwise report a deadlock.
-    keepBareEventLoopAlive(t);
+    keepBareAliveForVdf(t);
 
     const wallet = await createWallet();
     const genesisEpochHash = await buildGenesisEpochHash(wallet);
@@ -347,6 +339,31 @@ test('V1EpochProofProposalRequest rejects invalid VDF proof', async t => {
         'VDF proof is invalid'
     );
 });
+
+if (typeof globalThis.Bare === 'undefined') {
+    test('V1EpochProofProposalRequest accepts a valid proposal for the same epoch after a WASM trap (#1029)', async t => {
+        const {default: esmock} = await import('esmock');
+        const {vdf, wasm} = await loadIsolatedVdf();
+        const {default: Validator} = await esmock.strict(
+            '../../../../../../src/core/network/protocols/consensus/v1/validators/V1EpochProofProposalRequest.js',
+            {'@tracsystems/trac-vdf': vdf}
+        );
+        const wallet = await createWallet();
+        const payload = await buildProofProposalPayload(wallet);
+        const validator = new Validator(config, createState());
+        const validate = () => validator.validate(payload, {remotePublicKey: wallet.publicKey});
+
+        t.is(await validate(), true, 'the signed proposal is valid before the trap');
+        // This instance stays broken. Only a fresh instance can verify the next proposal.
+        const failed = wasm.current;
+        failed._vdf_verify_wesolowski = () => {
+            throw new globalThis.WebAssembly.RuntimeError('simulated verifier trap');
+        };
+        await assertProtocolError(t, validate, ConsensusResultCode.VDF_PROOF_INVALID);
+        t.is(await validate(), true, 'the same validator accepts the proof without a restart');
+        t.not(wasm.current, failed, 'the failed WASM instance was replaced');
+    });
+}
 
 test('V1EpochProofProposalRequest accepts proposer address matching remote public key', async t => {
     const wallet = await createWallet(testKeyPair1);

@@ -5,7 +5,7 @@ import { $TNK } from '../../../../src/core/state/utils/balance.js';
 import { applyStateMessageFactory } from '../../../../src/messages/state/applyStateMessageFactory.js';
 
 async function buildTransfer(sender, recipient, validator) {
-    const validity = await validator.state.getIndexerSequenceState();
+    const validity = await validator.state.getCurrentTxv();
     const { address, tro } = await applyStateMessageFactory(sender.wallet, sender.config)
         .buildPartialTransferOperationMessage(sender.wallet.address, recipient.wallet.address, $TNK(1n), validity, 'buffer');
     const complete = await applyStateMessageFactory(validator.wallet, validator.config)

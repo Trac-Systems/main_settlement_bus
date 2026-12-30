@@ -1,4 +1,10 @@
 import {OperationType} from "./constants.js";
+import {createMessage} from "./buffer.js";
+
+// Keep the signed bytes identical to the validator message checked by apply.
+export function createValidatorSigningMessage(networkId, txHash, nonce, operationType) {
+    return createMessage(networkId, txHash, nonce, operationType);
+}
 
 const isCoreAdmin = type => {
     return [

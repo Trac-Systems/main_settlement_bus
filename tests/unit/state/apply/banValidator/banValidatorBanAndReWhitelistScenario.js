@@ -18,7 +18,6 @@ import nodeEntryUtils, { ZERO_LICENSE } from '../../../../../src/core/state/util
 import addressUtils from '../../../../../src/core/state/utils/address.js';
 import { EntryType } from '../../../../../src/utils/constants.js';
 import { BALANCE_ZERO, toBalance } from '../../../../../src/core/state/utils/balance.js';
-import lengthEntryUtils from '../../../../../src/core/state/utils/lengthEntry.js';
 import { config } from '../../../../helpers/config.js';
 
 export default function banValidatorBanAndReWhitelistScenario() {
@@ -102,11 +101,6 @@ export default function banValidatorBanAndReWhitelistScenario() {
             );
         }
 
-        const writersLengthEntry = await adminPeer.base.view.get(EntryType.WRITERS_LENGTH);
-        const writersLengthBefore = writersLengthEntry
-            ? lengthEntryUtils.decodeBE(writersLengthEntry.value)
-            : 0;
-
         const addWriterPayload = await buildAddWriterPayload(context, {
             readerPeer: validatorPeer,
             validatorPeer: adminPeer
@@ -120,7 +114,6 @@ export default function banValidatorBanAndReWhitelistScenario() {
             readerPeer: validatorPeer,
             validatorPeer: adminPeer,
             writerInitialBalance: decodedRewhitelisted.balance,
-            expectedWriterIndex: writersLengthBefore,
             payload: addWriterPayload,
             skipSync: true
         });

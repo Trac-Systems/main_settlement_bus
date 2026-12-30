@@ -1,6 +1,7 @@
 import {
     EpochAppenderSelectionPhase,
     EpochAppendOutcome,
+    EpochAppenderVoteStatus,
 } from '../../../../../src/core/consensus/epochAppenderSelection/epochAppenderSelectionState.js';
 import test from 'brittle';
 import sinon from 'sinon';
@@ -8,6 +9,7 @@ import b4a from 'b4a';
 import {
     EpochAppenderSelector,
 } from '../../../../../src/core/consensus/epochAppenderSelection/EpochAppenderSelector.js';
+import { EpochAppenderSelectionErrorCode } from '../../../../../src/core/consensus/epochAppenderSelection/EpochAppenderSelectionError.js';
 import { EpochCoordinationRound } from '../../../../../src/core/consensus/services/EpochCoordinationRound.js';
 import { CustomEventType } from '../../../../../src/utils/constants.js';
 import { CONFIG, makeState, makeOperations } from '../epochCoordinatorTestHelpers.js';
@@ -35,11 +37,12 @@ async function setup(t, members = 1, monitor = false) {
     };
     state.getEpochAppenderSelectionContext = sinon.stub().callsFake(async () => ({ ...snapshot }));
     const readOutcome = sinon.stub().callsFake(async () => ({ status: outcome }));
-    const selector = new EpochAppenderSelector(publicKey, {
+    const selectionOperations = {
         load: async () => selectionState, save: async value => { selectionState = value; },
         readContext: state.getEpochAppenderSelectionContext, readOutcome,
         sendRequest: () => new Promise(() => {}),
-    }, 100, CONFIG.epochSignatureTimeout, monitor);
+    };
+    const selector = new EpochAppenderSelector(publicKey, selectionOperations, 100, CONFIG.epochSignatureTimeout, monitor);
     operations.appendSetEpoch.callsFake(async (payload, authorizeEpochAppend) => {
         await authorizeEpochAppend({ writerKey: state.writingKey.toString('hex'), from: writes.length });
         payloads.push(payload);
@@ -67,10 +70,81 @@ async function setup(t, members = 1, monitor = false) {
         return instance;
     }
     return {
-        clock, state, operations, selector, createRound, next, logger, payloads, writes, readOutcome,
+        clock, state, operations, selector, selectionOperations, createRound, next, logger, payloads, writes, readOutcome,
         setOutcome: value => { outcome = value; },
     };
 }
+
+async function racePeerGrantWithCancel(t, failureCode) {
+    const f = await setup(t, 3);
+    f.selectionOperations.sendRequest = async (_peer, request) => ({
+        ...request, voteStatus: EpochAppenderVoteStatus.GRANTED, observedCounter: request.logicalCounter, vote: request,
+    });
+    const writer = Promise.withResolvers();
+    f.operations.appendSetEpoch.onFirstCall().callsFake(async (_payload, authorize) => {
+        await writer.promise;
+        await authorize({ writerKey: f.state.writingKey.toString('hex'), from: 0 });
+    });
+    await f.createRound().run(f.next);
+    const { request } = f.selector.activeReservation;
+    const peerRequest = {
+        ...request, requester: request.members[1].publicKey, requestId: 'peer',
+        logicalCounter: request.logicalCounter + 1n,
+    };
+
+    // Hold the BUSY vote's save so the next peer request queues ahead of cancel().
+    const save = Promise.withResolvers();
+    sinon.stub(f.selectionOperations, 'save').callThrough().onFirstCall().returns(save.promise);
+    const cancel = sinon.spy(f.selector, 'cancel');
+    const busy = f.selector.handleSelectionRequest(peerRequest, () => {});
+    let grant;
+    try {
+        if (failureCode === EpochAppenderSelectionErrorCode.CONTEXT_CHANGED) {
+            await f.clock.tickAsync(0);
+            const context = { ...await f.state.getEpochAppenderSelectionContext(), targetEpoch: '7', parentHash: 'bb'.repeat(32) };
+            f.state.getCurrentEpoch.resolves(6n);
+            f.state.getEpochAppenderSelectionContext.resolves(context);
+            grant = f.selector.handleSelectionRequest({ ...peerRequest, ...context, requestId: 'peer-next' }, () => {});
+        } else {
+            await f.clock.tickAsync(CONFIG.epochSignatureTimeout);
+            grant = f.selector.handleSelectionRequest(peerRequest, () => {});
+        }
+        writer.resolve();
+        await f.clock.tickAsync(0);
+        const failure = await f.operations.appendSetEpoch.firstCall.returnValue.catch(error => error);
+        t.is(failure?.code, failureCode);
+        t.ok(cancel.calledOnceWithExactly(request.requestId), 'cancellation is queued while the reservation is held');
+        t.is(f.selector.activeReservation.phase, EpochAppenderSelectionPhase.HELD);
+    } finally {
+        save.resolve();
+    }
+    t.is(await busy, false);
+    t.is(await grant, true);
+    t.is(await cancel.firstCall.returnValue, false, 'the peer grant won the race');
+    t.absent(f.selector.activeReservation);
+    t.absent(f.selector.getRecordedAppendOutcome(request.requestId));
+    return f;
+}
+
+test('coordinated FSM retries when a queued peer grant releases the expired reservation before cancel', async t => {
+    const f = await racePeerGrantWithCancel(t, EpochAppenderSelectionErrorCode.ELECTION_SUPERSEDED);
+    await f.clock.tickAsync(CONFIG.epochBackoffDelay);
+    t.ok(f.state.refresh.calledOnce, 'the failed attempt leaves the wait state and retries after backoff');
+    t.is(f.operations.appendSetEpoch.callCount, 1, 'the new peer vote is respected');
+    await f.clock.tickAsync(CONFIG.epochSignatureTimeout - CONFIG.epochBackoffDelay);
+    t.is(f.writes.length, 1, 'the same round publishes once the peer vote expires');
+    f.setOutcome(EpochAppendOutcome.EPOCH_ADVANCED);
+    await f.state.emit(CustomEventType.EPOCH_CREATED, { epoch: uint64ToBuffer(6n) });
+    t.ok(f.next.calledOnceWithExactly(CONFIG.epochInterval), 'the next round is scheduled once');
+});
+
+test('coordinated FSM reloads when a queued peer grant for the next epoch wins the race with cancel', async t => {
+    const f = await racePeerGrantWithCancel(t, EpochAppenderSelectionErrorCode.CONTEXT_CHANGED);
+    await f.clock.tickAsync(CONFIG.epochBackoffDelay);
+    t.ok(f.next.calledOnceWithExactly(CONFIG.epochInterval), 'signed progress schedules a fresh round');
+    t.is(f.operations.appendSetEpoch.callCount, 1, 'the obsolete payload is never retried');
+    t.is(f.writes.length, 0);
+});
 
 test('coordinated FSM retries after election expiry and ignores a late append failure from the old term', async t => {
     const f = await setup(t);

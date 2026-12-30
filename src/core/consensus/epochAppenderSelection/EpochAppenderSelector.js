@@ -250,8 +250,8 @@ export class EpochAppenderSelector {
     }
 
     /**
-     * Handles a peer vote for the current request. Each peer counts once. A reply with a higher
-     * election term ends the current selection attempt.
+     * Handles one vote per peer for the current request. A higher term informs the next election.
+     * The peer's refusal leaves this election open while a majority is still possible.
      *
      * @param {import('./epochAppenderSelectionState.js').EpochAppendReply} selectionReply Validated reply with the peer's saved vote.
      * @param {string} peerPublicKey Verified wallet public key of the peer, encoded as hex.
@@ -278,11 +278,6 @@ export class EpochAppenderSelector {
             }
             this.#replyCollection?.respondingPeers.add(peerPublicKey);
             this.#observePeerCounter(selectionReply.observedCounter);
-            if (selectionReply.vote.logicalCounter > activeReservation.request.logicalCounter) {
-                failure = this.#createSupersededElectionError();
-                this.#releaseReservation(activeReservation.request);
-                return false;
-            }
             if (selectionReply.voteStatus !== EpochAppenderVoteStatus.GRANTED ||
                 !sameSelectionRequest(selectionReply.vote, activeReservation.request) ||
                 !sameSelectionRequest(this.#selectionState.vote?.request, activeReservation.request) ||

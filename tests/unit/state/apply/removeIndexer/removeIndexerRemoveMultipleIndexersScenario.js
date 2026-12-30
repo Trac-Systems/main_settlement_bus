@@ -1,8 +1,6 @@
 import b4a from 'b4a';
 import { test } from 'brittle';
 import nodeEntryUtils from '../../../../../src/core/state/utils/nodeEntry.js';
-import { EntryType } from '../../../../../src/utils/constants.js';
-import lengthEntryUtils from '../../../../../src/core/state/utils/lengthEntry.js';
 import { eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
 import { initializeBalances, whitelistAddress } from '../common/commonScenarioHelper.js';
 import { promotePeerToWriter } from '../addWriter/addWriterScenarioHelpers.js';
@@ -35,7 +33,6 @@ export default function removeIndexerRemoveMultipleIndexersScenario() {
         }
 
         for (const peer of candidates) {
-            const writersLengthBefore = await readWritersLength(adminPeer.base);
             const indexerEntryBefore = await adminPeer.base.view.get(peer.wallet.address);
             const adminEntryBefore = await adminPeer.base.view.get(adminPeer.wallet.address);
 
@@ -56,7 +53,6 @@ export default function removeIndexerRemoveMultipleIndexersScenario() {
                 indexerEntryBefore: { value: b4a.from(indexerEntryBefore.value) },
                 adminEntryBefore: { value: b4a.from(adminEntryBefore.value) },
                 payload,
-                writersLengthBefore,
                 skipSync: true
             });
 
@@ -72,10 +68,9 @@ async function prepareWriterCandidate(t, context, peer) {
     if (!funding) {
         throw new Error('addIndexer scenarios require writerInitialBalance buffer.');
     }
-    const expectedWriterIndex = await deriveNextWriterIndex(context.adminBootstrap.base);
     await initializeBalances(context, [[peer.wallet.address, funding]]);
     await whitelistAddress(context, peer.wallet.address);
-    await promotePeerToWriter(t, context, { readerPeer: peer, expectedWriterIndex });
+    await promotePeerToWriter(t, context, { readerPeer: peer });
 }
 
 async function promoteWriterToIndexer(t, context, writerPeer) {
@@ -143,20 +138,6 @@ async function assertNodeIsWriterNonIndexer(t, targetPeer, allPeers) {
         const hasMembership = indexerMembershipIncludes(peer.base, writingKey);
         t.is(hasMembership, false, `${peer.name} does not keep ${targetPeer.wallet.address} in validator set`);
     }
-}
-
-async function readWritersLength(base) {
-    const entry = await base.view.get(EntryType.WRITERS_LENGTH);
-    if (!entry?.value) return 0;
-    return entry.value.readUInt32BE();
-}
-
-async function deriveNextWriterIndex(base) {
-    const entry = await base.view.get(EntryType.WRITERS_LENGTH);
-    if (!entry?.value) {
-        return 0;
-    }
-    return lengthEntryUtils.decodeBE(entry.value);
 }
 
 function indexerMembershipIncludes(base, writingKey) {

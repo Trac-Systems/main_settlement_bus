@@ -62,11 +62,13 @@ test('consensus refreshes quorum when membership grows from two to five before a
         return result;
     };
 
+    const genesisWindow = await proposer.state.getTxvWindow();
     const round = network.startRound();
     await firstPayloadReady.promise;
     const firstProof = decodeEpochProofV1(safeDecodeApplyOperation(firstPayload).seo.data);
     t.is(firstProof.app.length, 0, 'the original two-indexer payload needs no external approval');
     for (const node of nodes.slice(2)) await network.addIndexer(node);
+    t.alike(await proposer.state.getTxvWindow(), genesisWindow, 'adding three indexers preserves both TXVs');
     resumePayload.resolve();
 
     await waitFor('four peers to verify the proposal', () => {
@@ -104,6 +106,7 @@ test('consensus refreshes quorum when membership grows from two to five before a
     holdResponses = false;
     for (const response of responses) response.release.resolve();
     await assertSignedEpoch(t, network);
+    t.alike(await proposer.state.getTxvWindow(), { current: await proposer.state.getEpoch(1n), previous: genesisWindow.current });
     await waitFor('round completion after membership growth', () => round.completed);
 
     t.is(append.callCount, 1, 'only the payload meeting the new quorum is appended');

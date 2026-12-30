@@ -358,7 +358,7 @@ new IndexerSequenceStateInvalidScenario({
     setupScenario: setupSetGenesisEpochScenario,
     buildValidPayload: buildSetGenesisEpochPayload,
     assertStateUnchanged: assertRejectedLocally,
-    expectedLogs: ['Indexer sequence state is invalid.']
+    expectedLogs: ['Invalid transaction validity state.']
 }).performScenario();
 
 // op.cco.txv !== indexersSequenceState
@@ -402,8 +402,7 @@ test('State.apply SET_GENESIS_EPOCH detects the same transaction in consecutive 
     assertLog(t, logs, 'Operation has already been applied.');
 });
 
-// currentEpoch !== null
-test('State.apply SET_GENESIS_EPOCH ignores any non-null current epoch entry', async t => {
+test('State.apply SET_GENESIS_EPOCH rejects a malformed current epoch without reverting to legacy TXV', async t => {
     const context = await setupSetGenesisEpochScenario(t);
     const payload = await buildSetGenesisEpochPayload(context);
     const { logs, result } = captureApplyErrors(() =>
@@ -416,7 +415,7 @@ test('State.apply SET_GENESIS_EPOCH ignores any non-null current epoch entry', a
     await result;
 
     await assertGenesisUninitialized(t, context.adminBootstrap.base, payload);
-    assertLog(t, logs, 'Current epoch is set. Cannot set a new genesis epoch');
+    assertLog(t, logs, 'Invalid transaction validity state.');
 });
 
 test('State.apply SET_GENESIS_EPOCH ignores a second distinct genesis in one batch', async t => {
@@ -537,6 +536,7 @@ test('State.apply SET_GENESIS_EPOCH fails when the entire epoch record cannot be
 
     t.ok(injected, 'versioned genesis epoch record hash failure was injected');
     await assertSetGenesisEpochFailureState(t, context, payload, { skipSync: true });
+    await context.adminBootstrap.state.handleViewUpdate(context.adminBootstrap.base.view.core.length, context.adminBootstrap.base.view);
     t.is(events.length, 0, 'hash failure does not emit GENESIS_EPOCH_CREATED');
     assertLog(t, logs, 'Failed to hash genesis epoch proof.');
 });
@@ -545,12 +545,18 @@ test('State.apply SET_GENESIS_EPOCH fails when the entire epoch record cannot be
 test('State.apply SET_GENESIS_EPOCH initializes and replicates the complete genesis state', async t => {
     const context = await setupSetGenesisEpochScenario(t, { nodes: 3 });
     const payload = await buildSetGenesisEpochPayload(context);
-    let epochCreated;
-    context.adminBootstrap.state.once(CustomEventType.GENESIS_EPOCH_CREATED, event => { epochCreated = event; });
+    const { state, base, wallet } = context.adminBootstrap;
+    const events = [];
+    state.on(CustomEventType.GENESIS_EPOCH_CREATED, event => events.push(event));
 
-    await appendAndUpdate(context.adminBootstrap.base, payload);
-    await assertGenesisInitialized(t, context.adminBootstrap.base, payload);
-    t.alike(epochCreated, { epoch: 0n, proposerAddress: context.adminBootstrap.wallet.address }, 'genesis emits GENESIS_EPOCH_CREATED');
+    await appendAndUpdate(base, payload);
+    await assertGenesisInitialized(t, base, payload);
+    const length = base.view.core.length;
+    await state.handleViewUpdate(length - 1, base.view);
+    t.alike(events, [], 'genesis is not published before confirmation');
+    await state.handleViewUpdate(length, base.view);
+    await state.handleViewUpdate(length, base.view);
+    t.alike(events, [{ epoch: 0n, proposerAddress: wallet.address }], 'signed genesis emits GENESIS_EPOCH_CREATED once');
 
     await context.sync();
     for (const reader of context.peers.slice(1)) {

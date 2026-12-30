@@ -1,4 +1,4 @@
-import test from 'brittle';
+import test from '../../../helpers/registerTest.js';
 import sinon from 'sinon';
 import { VDFService } from '../../../../src/core/consensus/services/VDFService.js';
 

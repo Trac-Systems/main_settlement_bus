@@ -12,7 +12,7 @@ import * as escrowEntryUtils from '../../../../../src/core/state/utils/escrowEnt
 import {$TNK} from '../../../../../src/core/state/utils/balance.js';
 import {EntryType} from '../../../../../src/utils/constants.js';
 import {uint64ToBuffer} from '../../../../../src/utils/buffer.js';
-import {deriveIndexerSequenceState, eventFlush} from '../../../../helpers/autobaseTestHelpers.js';
+import {deriveTxv, eventFlush} from '../../../../helpers/autobaseTestHelpers.js';
 import {config} from '../../../../helpers/config.js';
 import {createHtlcLockTransactionHash} from '../../../../helpers/htlcLock.js';
 import {
@@ -74,7 +74,7 @@ export async function buildHtlcLockPayload(
     const metadata = Object.hasOwn(options, 'metadata') ? options.metadata : DEFAULT_METADATA;
     const {makerPeer, claimantPeer} = context.htlcLockScenario;
     const validatorPeer = signingValidatorPeer;
-    const txValidity = suppliedTxValidity ?? await deriveIndexerSequenceState(validatorPeer.base);
+    const txValidity = suppliedTxValidity ?? await deriveTxv(validatorPeer.base);
     const signerSet = [makerPeer.wallet.publicKey];
     const lock = {
         claimAddress: claimantPeer.wallet.address,
@@ -140,11 +140,25 @@ export async function appendHtlcLock(context, payload) {
     await eventFlush();
 }
 
+// These tests move the epoch pointer without computing a chain of VDF proofs.
+// Supply distinct fixture hashes for each simulated epoch and keep the real H(0).
+export function fixtureEpochHash(encodedEpoch) {
+    return tracCryptoApi.hash.sha256(encodedEpoch);
+}
+
+export function epochOverrides(encodedEpoch) {
+    const epoch = encodedEpoch.readBigUInt64BE(0);
+    const overrides = new Map([[EntryType.EPOCH_CURRENT, encodedEpoch]]);
+    if (epoch > 0n) overrides.set(EntryType.EPOCH + epoch, fixtureEpochHash(encodedEpoch));
+    if (epoch > 1n) overrides.set(EntryType.EPOCH + (epoch - 1n), fixtureEpochHash(uint64ToBuffer(epoch - 1n)));
+    return overrides;
+}
+
 export async function appendHtlcLockAtCurrentEpoch(context, payload, currentEpoch) {
     await applyWithEntryOverrides(
         context,
         payload,
-        new Map([[EntryType.EPOCH_CURRENT, uint64ToBuffer(currentEpoch)]])
+        epochOverrides(uint64ToBuffer(currentEpoch))
     );
 }
 

@@ -76,6 +76,15 @@ export async function assertAddAdminRequesterFailureState(t, context) {
 
 export async function assertAddAdminRequesterFailureStateLocal(t, context) {
     const adminNode = context.adminBootstrap;
+    for (const key of [
+        EntryType.LICENSE_COUNT,
+        EntryType.LICENSE_INDEX + 1,
+        adminNode.wallet.address,
+        EntryType.WRITERS_INDEX + 0,
+        EntryType.WRITERS_LENGTH
+    ]) {
+        t.is(await adminNode.base.view.get(key), null, `no partial admin write for ${key}`);
+    }
 
     const adminEntryRecord = await adminNode.base.view.get(EntryType.ADMIN);
     t.is(adminEntryRecord, null, 'admin entry remains absent');
@@ -138,18 +147,8 @@ export async function assertAdminState(t, base, wallet, writingKey, payload) {
         'writer registry links writing key to admin'
     );
 
-    const writersLengthEntry = await base.view.get(EntryType.WRITERS_LENGTH);
-    t.ok(writersLengthEntry, 'writers length entry exists');
-    const writersLength = lengthEntryUtils.decodeBE(writersLengthEntry.value);
-    t.is(writersLength, 1, 'writers length increments to 1');
-
-    const writerIndexEntry = await base.view.get(`${EntryType.WRITERS_INDEX}0`);
-    t.ok(writerIndexEntry, 'writer index entry exists');
-    t.is(
-        writerIndexEntry.value.toString('ascii'),
-        adminAddressBuffer.toString('ascii'),
-        'writer index 0 stores admin address'
-    );
+    t.is(await base.view.get(EntryType.WRITERS_LENGTH), null, 'no legacy writer count');
+    t.is(await base.view.get(EntryType.WRITERS_INDEX + 0), null, 'no legacy admin index entry');
 
     const licenseCountEntry = await base.view.get(EntryType.LICENSE_COUNT);
     t.ok(licenseCountEntry, 'license count entry exists');

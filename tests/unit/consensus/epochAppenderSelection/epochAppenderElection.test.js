@@ -157,6 +157,61 @@ test('a responsive peer denying a two-member election never triggers a solo fall
     t.absent(f.nodes[0].activeReservation);
 });
 
+async function requestInSecondTerm(f, peer) {
+    const first = await f.request(peer);
+    await f.nodes[peer].cancel(first.requestId);
+    return f.request(peer);
+}
+
+test('a higher-term reply preserves the local vote and grants already collected', async t => {
+    const f = cluster(t, 5);
+    const newer = await requestInSecondTerm(f, 1);
+    const request = await f.request(0);
+    await f.deliver(request, 2, 0);
+
+    const refusal = await f.deliver(request, 1, 0);
+    t.is(refusal.voteStatus, EpochAppenderVoteStatus.STALE);
+    t.is(f.stored.get(0).clock, newer.logicalCounter, 'the clock advances for future elections');
+    t.is(f.stored.get(0).vote.request.requestId, request.requestId);
+    t.is(f.nodes[0].activeReservation?.phase, 'REQUESTING', 'the refusal contributes no vote');
+
+    await f.deliver(request, 3, 0);
+    t.is(f.nodes[0].activeReservation?.phase, 'HELD', 'the two grants and local vote form a majority');
+});
+
+test('granting a vote for the next signed context still supersedes a pending election', async t => {
+    const f = cluster(t, 3, { clock: true });
+    const newer = await requestInSecondTerm(f, 1);
+    f.disconnected.add(2);
+    const request = await f.request(0);
+    const waiting = f.nodes[0].waitForAppenderSelection(request).catch(error => error);
+    await f.timer.tickAsync(0);
+    t.is(f.nodes[0].activeReservation?.phase, 'REQUESTING', 'one refusal leaves time for another vote');
+
+    await f.nodes[1].cancel(newer.requestId);
+    f.snapshot.targetEpoch = (BigInt(request.targetEpoch) + 1n).toString();
+    f.snapshot.parentHash = key(500);
+    const next = await f.request(1);
+    t.is((await f.deliver(next, 0)).voteStatus, EpochAppenderVoteStatus.GRANTED);
+    t.is((await waiting)?.code, EpochAppenderSelectionErrorCode.ELECTION_SUPERSEDED);
+    t.absent(f.nodes[0].activeReservation);
+    t.is(f.stored.get(0).vote.request.requestId, next.requestId);
+});
+
+for (const count of [2, 3]) {
+    test(`higher-term refusals end a ${count}-member election when a majority is impossible`, async t => {
+        const f = cluster(t, count, { clock: true });
+        for (let peer = 1; peer < count; peer++) await requestInSecondTerm(f, peer);
+        const request = await f.request(0);
+        const waiting = f.nodes[0].waitForAppenderSelection(request).catch(error => error);
+        await f.timer.tickAsync(1000);
+        t.is((await waiting)?.code, EpochAppenderSelectionErrorCode.REPLIES_INCOMPLETE);
+        t.absent(f.nodes[0].activeReservation);
+        const retry = await f.request(0);
+        t.ok(retry.logicalCounter > f.stored.get(1).clock, 'the next election starts above the observed term');
+    });
+}
+
 test('a split election retries in a higher term and can then reach a majority', async t => {
     const f = cluster(t, 3, { clock: true });
     const requests = await Promise.all(f.nodes.map((_node, index) => f.request(index)));
@@ -186,18 +241,21 @@ test('duplicate and stale votes cannot satisfy a new five-member election', asyn
     t.is(f.nodes[0].activeReservation.phase, 'HELD');
 });
 
-test('authorization checks its deadline again after a slow durable marker write', async t => {
+test('authorization checks its deadline after a slow marker write and the first refresh releases the reservation', async t => {
     const timer = sinon.useFakeTimers();
     const gate = Promise.withResolvers();
     const started = Promise.withResolvers();
+    let stored;
     const node = new EpochAppenderSelector(key(1), {
-        load: async () => null,
+        load: async () => stored,
         save: async state => {
+            stored = state;
             if (state.active?.phase === 'PUBLISHING') {
                 started.resolve();
                 await gate.promise;
             }
         },
+        readOutcome: async () => ({ status: EpochAppendOutcome.UNKNOWN }),
     }, undefined, 1000);
     t.teardown(async () => { gate.resolve(); await node.close(); timer.restore(); });
     const request = await node.createSelectionRequest(context(1), b4a.from('proof'));
@@ -206,6 +264,16 @@ test('authorization checks its deadline again after a slow durable marker write'
     await timer.tickAsync(1001);
     gate.resolve();
     t.is((await publication).code, EpochAppenderSelectionErrorCode.ELECTION_SUPERSEDED);
+    t.is(stored.active.phase, 'PUBLISHING', 'the marker was saved before authorization failed');
+    t.is(await node.cancel(request.requestId), false, 'ordinary cancellation preserves a publication');
+    const blocked = await node.createSelectionRequest(context(1), b4a.from('retry')).catch(error => error);
+    t.is(blocked.code, EpochAppenderSelectionErrorCode.PUBLICATION_UNRESOLVED);
+
+    // The deadline already passed during the save. No further clock advance is needed.
+    t.alike(await node.refreshAppendOutcome(), { status: EpochAppendOutcome.SELECTION_EXPIRED });
+    t.absent(stored.active, 'the release is persisted');
+    const retry = await node.createSelectionRequest(context(1), b4a.from('retry'));
+    t.is(retry.logicalCounter, request.logicalCounter + 1n);
 });
 
 for (const count of [3, 4, 5, 6, 7]) {

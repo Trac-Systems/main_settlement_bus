@@ -58,7 +58,7 @@ function createMockConnection(publicKeyHex, { withProtocolSession = true, withCo
     };
 }
 
-async function loadNetwork({ isIndexer = false, currentEpoch = null, indexerCount = 0, walletAddress = 'trac_test', state: providedState = null } = {}) {
+async function loadNetwork({ isIndexer = false, currentEpoch = null, indexerCount = 0, walletAddress = 'trac_test', state: providedState = null, open = true } = {}) {
     const { default: esmock } = await import('esmock');
     let swarmInstance = null;
     let validatorConnectionManagerInstance = null;
@@ -174,8 +174,9 @@ async function loadNetwork({ isIndexer = false, currentEpoch = null, indexerCoun
     class EpochCoordinatorServiceMock {
         constructor() {
             epochCoordinatorServiceInstance = this;
-            this.start = sinon.stub();
-            this.stop = sinon.stub();
+            this.coordinationEnabled = false;
+            this.start = sinon.stub().callsFake(() => { this.coordinationEnabled = true; });
+            this.stop = sinon.stub().callsFake(() => { this.coordinationEnabled = false; });
         }
 
         async ready() {}
@@ -199,6 +200,10 @@ async function loadNetwork({ isIndexer = false, currentEpoch = null, indexerCoun
 
         connected(publicKey) {
             return this.exists(publicKey);
+        }
+
+        connectedPeers() {
+            return Array.from(this.indexers);
         }
 
         async ready() {}
@@ -307,7 +312,7 @@ async function loadNetwork({ isIndexer = false, currentEpoch = null, indexerCoun
     state.getCurrentEpoch = async () => currentEpoch;
     state.isAdminAddress = async () => false;
     const network = new Network(state, store, config, wallet);
-    await network.ready()
+    if (open) await network.ready();
 
     return {
         network,
@@ -330,6 +335,54 @@ if (isBareRuntime) {
         t.pass('skipped in Bare because esmock depends on node:module');
     });
 } else {
+    test('Network releases partially opened resources if startup fails after creating the swarm', async t => {
+        const { network, state, epochAppenderSelector } = await loadNetwork({ open: false });
+        const failure = new Error('Unable to read membership');
+        let swarm;
+        state.indexerCount = async () => {
+            swarm = network.swarm;
+            throw failure;
+        };
+        t.is(await network.ready().catch(error => error), failure, 'preserves the startup error');
+        await network.close();
+        t.ok(epochAppenderSelector.close.calledOnce);
+        t.ok(swarm.destroy.calledOnce);
+    });
+
+    test('Network releases remaining resources when the epoch coordinator fails to close', async t => {
+        const { network, epochCoordinatorServiceInstance, epochAppenderSelector, swarmInstance,
+            validatorConnectionManagerInstance, indexerConnectionManagerInstance } = await loadNetwork();
+        const failure = new Error('Failed to close VDF service');
+        sinon.stub(epochCoordinatorServiceInstance, 'close').rejects(failure);
+        const pool = sinon.spy(network.transactionPoolService, 'stop');
+        const observer = sinon.spy(network.validatorObserverService, 'stop');
+        const indexers = sinon.spy(indexerConnectionManagerInstance, 'close');
+        const validators = sinon.spy(validatorConnectionManagerInstance, 'close');
+
+        t.is(await network.close().catch(error => error), failure, 'returns the coordinator error');
+        t.ok(epochAppenderSelector.close.calledOnce, 'closes the selector');
+        t.ok(pool.calledOnce, 'stops the transaction pool');
+        t.ok(observer.calledOnce, 'stops the validator observer');
+        t.ok(indexers.calledOnce, 'closes the indexer manager');
+        t.ok(validators.calledOnce, 'closes the validator manager');
+        t.ok(swarmInstance.destroy.calledOnce, 'destroys the swarm');
+        t.is(network.swarm, null);
+    });
+
+    test('Network preserves the first close error across synchronous and asynchronous failures', async t => {
+        const { network, validatorPendingRequestServiceInstance, indexerPendingRequestServiceInstance,
+            indexerConnectionManagerInstance, validatorConnectionManagerInstance, swarmInstance } = await loadNetwork();
+        const failure = new Error('Failed to close pending requests');
+        const pending = sinon.stub(validatorPendingRequestServiceInstance, 'close').throws(failure);
+        const indexerRequests = sinon.spy(indexerPendingRequestServiceInstance, 'close');
+        const indexers = sinon.stub(indexerConnectionManagerInstance, 'close').rejects(new Error('Indexer close failed'));
+        const validators = sinon.spy(validatorConnectionManagerInstance, 'close');
+
+        t.is(await network.close().catch(error => error), failure);
+        await t.execution(() => sinon.assert.callOrder(pending, indexerRequests, indexers, validators, swarmInstance.destroy));
+        t.ok(swarmInstance.destroy.calledOnce);
+    });
+
     test('Network rejoins a retained peer without explicit retries', async t => {
         const { network, swarmInstance } = await loadNetwork();
         t.teardown(() => network.close());
@@ -505,7 +558,12 @@ if (isBareRuntime) {
         });
 
         state.emit(CustomEventType.IS_INDEXER, publicKey);
-        await Promise.resolve(); // IS_INDEXER handlers await indexerCount / getCurrentEpoch.
+        await Promise.resolve();
+        t.absent(epochCoordinatorServiceInstance.start.called, 'apply can precede local membership');
+
+        state.isIndexer = () => true;
+        state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
+        await Promise.resolve();
 
         t.is(epochCoordinatorServiceInstance.start.callCount, 1, 'local indexer promotion starts the coordinator');
         await network.close();
@@ -523,10 +581,52 @@ if (isBareRuntime) {
 
         state.emit(CustomEventType.IS_NON_INDEXER, publicKey);
         await Promise.resolve();
+        t.absent(epochCoordinatorServiceInstance.stop.called, 'apply alone cannot revoke local membership');
+        state.isIndexer = () => false;
+        state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
 
         t.is(epochCoordinatorServiceInstance.stop.callCount, 1, 'local indexer demotion stops the coordinator');
         t.absent(indexerConnectionManagerInstance.setMax.called, 'local indexer demotion does not refresh connection capacity');
         await network.close();
+    });
+
+    test('Network reconciles skipped genesis and ignores repeated local role signals', async t => {
+        const { network, state, epochCoordinatorServiceInstance: coordinator } = await loadNetwork({ isIndexer: true });
+        t.teardown(() => network.close());
+        state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
+        await Promise.resolve();
+        t.absent(coordinator.start.called, 'no signed genesis yet');
+
+        state.getCurrentEpoch = async () => 0n;
+        state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
+        state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
+        await Promise.resolve();
+        t.is(coordinator.start.callCount, 1, 'a fast-forward can include genesis without changing the role');
+
+        state.isIndexer = () => false;
+        state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
+        state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
+        t.is(coordinator.stop.callCount, 1);
+    });
+
+    test('Network discards an epoch read completed after demotion or shutdown', async t => {
+        const { network, state, epochCoordinatorServiceInstance: coordinator } = await loadNetwork();
+        t.teardown(() => network.close());
+        for (const closing of [false, true]) {
+            const epoch = Promise.withResolvers();
+            state.isIndexer = () => true;
+            state.getCurrentEpoch = () => epoch.promise;
+            state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
+            if (closing) {
+                await network.close();
+            } else {
+                state.isIndexer = () => false;
+                state.emit(CustomEventType.LOCAL_INDEXER_UPDATE);
+            }
+            epoch.resolve(0n);
+            await Promise.resolve();
+            t.absent(coordinator.start.called);
+        }
     });
 
     test('Network#disconnectValidatorPeer clears pending validator attempts', async t => {
@@ -775,6 +875,67 @@ if (isBareRuntime) {
         t.ok(indexerConnectionManagerInstance.remove.calledWith(publicKeyBuffer), 'demoted remote indexer is removed before connection capacity is refreshed');
         t.is(indexerConnectionManagerInstance.setMax.callCount, 2, 'demoted remote indexer refreshes the indexer connection limit');
         t.teardown(async () => await network.close());
+    });
+
+    test('Network refreshes tracked and pending peers from signed roles after queue overflow', async t => {
+        const {
+            network, state, swarmInstance,
+            validatorConnectionManagerInstance: validators,
+            indexerConnectionManagerInstance: indexers,
+        } = await loadNetwork({ indexerCount: 3 });
+        t.teardown(() => network.close());
+        const [promoted, demoted, revoked, retained, pending, admin] = ['aa', 'bb', 'cc', 'dd', 'ee', 'ff'].map(hex => hex.repeat(32));
+        validators.add(promoted);
+        validators.add(revoked);
+        validators.add(retained);
+        validators.add(admin);
+        indexers.add(demoted);
+        indexers.add(admin);
+        await network.tryConnect(pending, 'indexer');
+        for (const key of [revoked, promoted]) swarmInstance.peers.set(key, createPeerInfo(b4a.from(key, 'hex')));
+        state.getNodeEntry = sinon.spy(async address => {
+            const key = tracCryptoApi.address.decode(address).toString('hex');
+            return { isIndexer: key === promoted || key === admin, isWriter: key !== revoked };
+        });
+        state.isValidatorAddress = async address => tracCryptoApi.address.decode(address).toString('hex') === admin;
+
+        state.emit(CustomEventType.MEMBERSHIP_RESYNC);
+        await new Promise(resolve => setImmediate(resolve));
+        t.is(state.getNodeEntry.callCount, 6);
+        t.absent(validators.exists(promoted));
+        t.absent(validators.exists(revoked));
+        t.ok(validators.exists(retained));
+        t.ok(validators.exists(admin), 'the eligible admin can hold both roles');
+        t.absent(indexers.remove.calledWith(admin));
+        t.ok(swarmInstance.leavePeer.calledOnceWithExactly(b4a.from(revoked, 'hex')));
+        t.ok(indexers.remove.calledWith(demoted));
+        t.absent(network.isConnectionPending(pending));
+        t.ok(indexers.setMax.calledWith(2));
+    });
+
+    test('Network coalesces membership refreshes and retries failed signed reads', async t => {
+        const { network, state, validatorConnectionManagerInstance: validators } = await loadNetwork();
+        const key = 'aa'.repeat(32);
+        validators.add(key);
+        const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        t.teardown(async () => {
+            clock.restore();
+            await network.close();
+        });
+        const first = Promise.withResolvers();
+        state.getNodeEntry = sinon.stub();
+        state.getNodeEntry.onFirstCall().returns(first.promise);
+        state.getNodeEntry.onSecondCall().rejects(new Error('signed block unavailable'));
+        state.getNodeEntry.onThirdCall().resolves({ isWriter: false, isIndexer: false });
+        for (let i = 0; i < 10; i++) state.emit(CustomEventType.MEMBERSHIP_RESYNC);
+        t.is(state.getNodeEntry.callCount, 1, 'only one read in flight');
+        first.resolve({ isWriter: true, isIndexer: false });
+        await clock.tickAsync(999);
+        t.is(state.getNodeEntry.callCount, 2, 'one more pass for overlapping notifications');
+        t.ok(validators.exists(key), 'a failed read does not revoke a role');
+        await clock.tickAsync(1);
+        t.is(state.getNodeEntry.callCount, 3);
+        t.absent(validators.exists(key));
     });
 
     for (const kind of ['proposal', 'approval', 'REQUEST', 'REPLY']) {
@@ -1058,6 +1219,8 @@ if (isBareRuntime) {
             CustomEventType.IS_INDEXER,
             CustomEventType.UNWRITABLE,
             CustomEventType.IS_NON_INDEXER,
+            CustomEventType.MEMBERSHIP_RESYNC,
+            CustomEventType.LOCAL_INDEXER_UPDATE,
             CustomEventType.GENESIS_EPOCH_CREATED,
         ];
         const otherListener = sinon.spy();
@@ -1067,7 +1230,7 @@ if (isBareRuntime) {
             const { network } = await loadNetwork({ state });
             t.teardown(() => network.close());
             for (const event of events) {
-                t.is(state.listenerCount(event), event === CustomEventType.IS_INDEXER ? 3 : 2);
+                t.is(state.listenerCount(event), 2);
             }
             const closing = network.close();
             for (const event of events) {

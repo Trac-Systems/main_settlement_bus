@@ -12,10 +12,14 @@ import Hypercore from 'hypercore';
 import {
     ACK_INTERVAL,
     AUTOBASE_VALUE_ENCODING,
+    EntryType,
+    EPOCH_BYTE_LENGTH,
+    HASH_BYTE_LENGTH,
     HYPERBEE_KEY_ENCODING,
     HYPERBEE_VALUE_ENCODING,
     TRAC_NAMESPACE
 } from '../../src/utils/constants.js';
+import { isBufferValid } from '../../src/utils/buffer.js';
 import Writer from 'autobase/lib/writer.js';
 import { config } from './config.js';
 import tracCryptoApi from 'trac-crypto-api';
@@ -256,7 +260,7 @@ export async function sync(bases, { checkHash = true } = {}) {
     });
 }
 
-function replicate(bases) {
+export function replicate(bases) {
     const streams = [];
     const missing = bases.slice();
 
@@ -329,6 +333,17 @@ function sameHeads(a, b) {
 
 export function eventFlush() {
     return new Promise(resolve => setImmediate(resolve));
+}
+
+export async function deriveTxv(base) {
+    const pointer = await base.view.get(EntryType.EPOCH_CURRENT);
+    if (!pointer) return deriveIndexerSequenceState(base);
+    if (!isBufferValid(pointer.value, EPOCH_BYTE_LENGTH)) throw new Error('Invalid epoch in test state.');
+
+    const epoch = b4a.from(pointer.value).readBigUInt64BE(0);
+    const proof = await base.view.get(EntryType.EPOCH + epoch.toString());
+    if (!isBufferValid(proof?.value, HASH_BYTE_LENGTH)) throw new Error('Invalid epoch hash in test state.');
+    return proof.value;
 }
 
 export function deriveIndexerSequenceState(base) {

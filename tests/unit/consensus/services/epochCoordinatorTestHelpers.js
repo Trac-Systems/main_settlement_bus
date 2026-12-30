@@ -70,6 +70,7 @@ export function makeEmitter() {
 
 export function makeState(overrides = {}) {
     const state = Object.assign(makeEmitter(), {
+        isIndexer: sinon.stub().returns(true),
         indexerCount: sinon.stub().resolves(1),
         getIndexersEntry: sinon.stub().resolves(makeIndexers(1)),
         writingKey: b4a.alloc(32, 1),

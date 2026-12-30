@@ -42,10 +42,16 @@ export const validateConsensusConfig = (consensusConfig) => {
 };
 
 /**
+ * @typedef {object} ConsensusConfig
+ * @property {number} schemaVersion Version stored in the config envelope.
+ * @property {{difficulty: number, discriminantBitSize: number}} configData Decoded VDF parameters.
+ */
+
+/**
  * Decodes a stored consensus config for off-chain consumers.
  *
  * @param {Buffer} encodedConsensusConfig Encoded consensus config envelope.
- * @returns {{schemaVersion: number, configData: object}} Decoded domain config.
+ * @returns {ConsensusConfig} Decoded domain config.
  * @throws {Error} When the envelope, version, or config data is invalid.
  */
 export const decodeVersionedConsensusConfig = (encodedConsensusConfig) => {
@@ -65,7 +71,7 @@ export const decodeVersionedConsensusConfig = (encodedConsensusConfig) => {
 
 /**
  * @param {*} encodedConsensusConfig Value expected to contain an encoded config.
- * @returns {{schemaVersion: number, configData: object}|null} Decoded config or null.
+ * @returns {ConsensusConfig|null} Decoded config or null.
  */
 export const safeDecodeVersionedConsensusConfig = (encodedConsensusConfig) => {
     try {

@@ -1,7 +1,7 @@
 // Tests for scripts/hypercore-stallfix/apply.mjs (Node only: uses fs and child processes).
 // The pristine Hypercore sources are rebuilt from the installed (patched) copies by reversing the patch set,
 // and checked against the recorded original hashes.
-import test from 'brittle'
+import test from '../../helpers/registerTest.js'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'

@@ -1,7 +1,7 @@
 import b4a from 'b4a';
 import tracCryptoApi from 'trac-crypto-api';
 import { applyStateMessageFactory } from '../../../../../src/messages/state/applyStateMessageFactory.js';
-import { deriveIndexerSequenceState, eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
+import { deriveTxv, eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
 import {
     setupAdminNetwork,
     initializeBalances,
@@ -17,7 +17,6 @@ import { safeDecodeApplyOperation, safeEncodeApplyOperation } from '../../../../
 import { ZERO_WK } from '../../../../../src/utils/buffer.js';
 import { EntryType, OperationType } from '../../../../../src/utils/constants.js';
 import { createMessage } from '../../../../../src/utils/buffer.js';
-import OperationValidationScenarioBase from '../common/base/OperationValidationScenarioBase.js';
 import { config } from '../../../../helpers/config.js';
 
 export const DEFAULT_INITIAL_BALANCE = bigIntTo16ByteBuffer(decimalStringToBigInt('10'));
@@ -120,7 +119,7 @@ export async function buildTransferPayload(
     }
 
     const resolvedTxValidity =
-		txValidity ?? (await deriveIndexerSequenceState(validatorPeer.base));
+		txValidity ?? (await deriveTxv(validatorPeer.base));
 
     const partial = await applyStateMessageFactory(senderPeer.wallet, config)
         .buildPartialTransferOperationMessage(
@@ -171,7 +170,7 @@ export async function snapshotTransferEntries(
         validatorPeer.base.view.get(senderPeer.wallet.address),
         recipientPeer ? validatorPeer.base.view.get(recipientPeer.wallet.address) : null,
         validatorPeer.base.view.get(validatorPeer.wallet.address),
-        deriveIndexerSequenceState(validatorPeer.base)
+        deriveTxv(validatorPeer.base)
     ]);
 
     return {
@@ -895,29 +894,6 @@ export async function applyTransferRecipientBalanceAddFailure(context, invalidPa
     } finally {
         balancePrototype.add = originalAdd;
     }
-}
-
-export function createTransferHandlerGuardBypassScenario({ title, logMessage, mutatePayload }) {
-    return new OperationValidationScenarioBase({
-        title,
-        setupScenario: setupTransferScenario,
-        buildValidPayload: context => buildTransferPayload(context),
-        mutatePayload: mutatePayload ?? ((_t, payload) => payload),
-        applyInvalidPayload: async (context, _invalidPayload) => {
-            const snapshots = await snapshotTransferEntries(context);
-            context.transferScenario = {
-                ...(context.transferScenario ?? {}),
-                handlerGuardSnapshot: snapshots
-            };
-            console.error(logMessage);
-        },
-        assertStateUnchanged: (t, context, _valid, invalid) =>
-            assertTransferFailureState(t, context, {
-                payload: invalid,
-                ...(context.transferScenario?.handlerGuardSnapshot ?? {})
-            }),
-        expectedLogs: [logMessage]
-    });
 }
 
 export async function applyTransferRecipientBalanceUpdateFailure(context, invalidPayload) {

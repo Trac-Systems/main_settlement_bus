@@ -27,8 +27,8 @@ export function isAddressValid(address, hrp) {
 }
 
 /**
- * Converts a valid bech32m address string to a buffer.
- * @param {string} bech32mAddress - The bech32m address to convert.
+ * Validates a bech32m address and returns its ASCII bytes.
+ * @param {string|Buffer} bech32mAddress - Wallet address or its stored ASCII bytes.
  * @param {string} hrp - The HRP of the bech32m address.
  * @returns {Buffer} The buffer representation of the address, or an empty buffer if invalid.
  */

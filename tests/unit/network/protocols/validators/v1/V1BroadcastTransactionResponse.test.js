@@ -2,6 +2,8 @@ import {test} from 'brittle';
 import b4a from 'b4a';
 import Autobase from 'autobase';
 import Hypercore from 'hypercore';
+import tracCryptoApi from 'trac-crypto-api';
+import {WalletProvider} from 'trac-wallet';
 
 import V1BroadcastTransactionResponse, {extractRequiredVaFromDecodedTx} from '../../../../../../src/core/network/protocols/validators/v1/validators/V1BroadcastTransactionResponse.js';
 import {V1ProtocolError} from '../../../../../../src/core/network/protocols/validators/v1/V1ProtocolError.js';
@@ -11,16 +13,30 @@ import {
     unsafeDecodeApplyOperation,
 } from '../../../../../../src/codecs/apply/applyOperationCodec.js';
 import {addressToBuffer} from '../../../../../../src/core/state/utils/address.js';
-import {publicKeyToAddress} from '../../../../../../src/utils/helpers.js';
-import {OperationType, NetworkResultCode} from '../../../../../../src/utils/constants.js';
+import {$TNK} from '../../../../../../src/core/state/utils/balance.js';
+import {networkMessageFactory} from '../../../../../../src/messages/network/v1/networkMessageFactory.js';
+import {applyStateMessageFactory} from '../../../../../../src/messages/state/applyStateMessageFactory.js';
+import {operationToPayload} from '../../../../../../src/utils/applyOperations.js';
+import {createMessage} from '../../../../../../src/utils/buffer.js';
+import {generateUUID, publicKeyToAddress} from '../../../../../../src/utils/helpers.js';
+import {NETWORK_CAPABILITIES, NetworkOperationType, OperationType, NetworkResultCode} from '../../../../../../src/utils/constants.js';
 import { config } from '../../../../../helpers/config.js';
 import { createState } from '../../../utils/createState.js';
+import {
+    buildBootstrapDeploymentPayload,
+    buildHtlcLockPayload,
+    buildRoleAccessPayload,
+    buildTransactionPayload,
+    buildTransferPayload,
+    DEFAULT_TX_VALIDITY,
+} from '../../../utils/sharedValidatorTestUtils.js';
 import protobufFixtures from '../../../../../fixtures/applyOperation.fixtures.js';
-import { testKeyPair1 } from '../../../../../fixtures/apply.fixtures.js';
+import { testKeyPair1, testKeyPair2 } from '../../../../../fixtures/apply.fixtures.js';
 
 const remotePublicKey = b4a.from(testKeyPair1.publicKey, 'hex');
 const remoteAddressBuffer = addressToBuffer(publicKeyToAddress(remotePublicKey, config), config.addressPrefix);
-const writerKey = b4a.alloc(32, 2);
+const writerManifest = {signers: [{publicKey: b4a.alloc(32, 2)}]};
+const writerKey = Hypercore.key(writerManifest);
 const completeClaim = () => ({
     ...protobufFixtures.validHtlcClaimOperation,
     hco: {
@@ -54,6 +70,30 @@ const createValidator = (stateOverrides = {}) =>
         ...defaultStateOverrides,
         ...stateOverrides
     }), config);
+
+async function signCompletion(wallet, request, vn = b4a.alloc(32, 0x53)) {
+    const key = operationToPayload(request.type);
+    const operation = request[key];
+    const message = createMessage(config.networkId, operation.tx, vn, request.type);
+    const vs = wallet.sign(await tracCryptoApi.hash.blake3(message));
+    return {...request, [key]: {...operation, va: remoteAddressBuffer, vn, vs}};
+}
+
+async function validateProvenOperation(wallet, request, complete) {
+    // Stand in for proof verification while keeping both signatures and the block encoding real.
+    const validator = createValidator({
+        verifyProofOfPublication: async value => ({proof: {block: {value}, manifest: writerManifest}})
+    });
+    const block = Autobase.encodeValue(unsafeEncodeApplyOperation(complete));
+    const response = await networkMessageFactory(wallet, config).buildBroadcastTransactionResponse(
+        generateUUID(), NETWORK_CAPABILITIES, NetworkResultCode.RESULT_CODE_OK, block, Date.now()
+    );
+    return validator.validate(response, {remotePublicKey}, {
+        requestType: NetworkOperationType.BROADCAST_TRANSACTION_REQUEST,
+        requestedTo: testKeyPair1.publicKey,
+        requestTxData: unsafeEncodeApplyOperation(request)
+    });
+}
 
 const overrideCheckMethods = (t, overrides) => {
     const originals = {};
@@ -163,6 +203,7 @@ test('validate runs proof validation pipeline when result code is OK', async t =
         };
     };
     validator.validateValidatorCorrectness = async () => calls.push('validator-correctness');
+    validator.validateValidatorCompletion = async () => calls.push('validator-completion');
 
     const result = await validator.validate(
         { broadcast_transaction_response: { result: NetworkResultCode.RESULT_CODE_OK } },
@@ -181,7 +222,8 @@ test('validate runs proof validation pipeline when result code is OK', async t =
         'assert-proof-payload',
         'schema-complete',
         'writer-key',
-        'validator-correctness'
+        'validator-correctness',
+        'validator-completion'
     ]);
 });
 
@@ -322,48 +364,58 @@ test('validateDecodedCompletePayloadSchema requires complete claim validator met
     }
 });
 
-test('validate accepts a proven claim with matching validator and writer identity', async t => {
-    const validator = createValidator();
-    const requestTxData = unsafeEncodeApplyOperation(protobufFixtures.validHtlcClaimOperation);
-    const responseTxData = unsafeEncodeApplyOperation(completeClaim());
+test('validate checks the validator signature inside a signed OK response for every supported operation', async t => {
+    const wallet = await new WalletProvider(config).fromSecretKey(testKeyPair1.secretKey);
+    const requester = await new WalletProvider(config).fromSecretKey(testKeyPair2.secretKey);
+    const lockId = b4a.alloc(32, 0x44);
+    const requests = [
+        await buildRoleAccessPayload(OperationType.ADD_WRITER, requester),
+        await buildRoleAccessPayload(OperationType.REMOVE_WRITER, requester),
+        await buildRoleAccessPayload(OperationType.ADMIN_RECOVERY, requester),
+        await buildBootstrapDeploymentPayload(requester),
+        await buildTransactionPayload(requester),
+        await buildTransferPayload(requester, wallet.address, $TNK(1n)),
+        await buildHtlcLockPayload(requester, wallet.address),
+        await applyStateMessageFactory(requester, config).buildPartialHtlcClaimOperationMessage(
+            requester.address, DEFAULT_TX_VALIDITY, lockId, b4a.alloc(32, 0x55)
+        ),
+        await applyStateMessageFactory(requester, config).buildPartialHtlcRefundOperationMessage(
+            requester.address, DEFAULT_TX_VALIDITY, lockId
+        )
+    ];
 
-    validator.isPayloadSchemaValid = () => true;
-    validator.validateResponseType = () => true;
-    validator.validatePeerCorrectness = () => true;
-    validator.validateSignature = async () => true;
-    validator.verifyProofOfPublication = async () => ({
-        proof: {block: {value: b4a.alloc(1)}, manifest: {}}
-    });
-    overrideFunction(t, Autobase, 'decodeValue', async () => responseTxData);
-    overrideFunction(t, Hypercore, 'key', () => writerKey);
+    for (const request of requests) {
+        const complete = await signCompletion(wallet, request);
+        t.ok(await validateProvenOperation(wallet, request, complete), `valid completion for type ${request.type}`);
 
-    t.ok(await validator.validate(
-        {broadcast_transaction_response: {result: NetworkResultCode.RESULT_CODE_OK}},
-        {remotePublicKey},
-        {requestTxData},
-    ));
+        complete[operationToPayload(request.type)].vs[0] ^= 1;
+        await t.exception(validateProvenOperation(wallet, request, complete), {
+            name: 'V1ProtocolError', resultCode: NetworkResultCode.RESULT_CODE_TX_SIGNATURE_INVALID
+        }, `invalid completion signature for type ${request.type}`);
+    }
 });
 
-test('validate accepts a proven refund with matching validator and writer identity', async t => {
-    const validator = createValidator();
-    const requestTxData = unsafeEncodeApplyOperation(protobufFixtures.validPartialHtlcRefundOperation);
-    const responseTxData = unsafeEncodeApplyOperation(completeRefund());
+test('validate rejects a transfer when the validator reuses requester fields', async t => {
+    const wallet = await new WalletProvider(config).fromSecretKey(testKeyPair1.secretKey);
+    const requester = await new WalletProvider(config).fromSecretKey(testKeyPair2.secretKey);
+    const request = await buildTransferPayload(requester, wallet.address, $TNK(1n));
 
-    validator.isPayloadSchemaValid = () => true;
-    validator.validateResponseType = () => true;
-    validator.validatePeerCorrectness = () => true;
-    validator.validateSignature = async () => true;
-    validator.verifyProofOfPublication = async () => ({
-        proof: {block: {value: b4a.alloc(1)}, manifest: {}}
-    });
-    overrideFunction(t, Autobase, 'decodeValue', async () => responseTxData);
-    overrideFunction(t, Hypercore, 'key', () => writerKey);
+    const sameNonce = await signCompletion(wallet, request, request.tro.in);
+    await t.exception(validateProvenOperation(wallet, request, sameNonce), {
+        name: 'V1ProtocolError', resultCode: NetworkResultCode.RESULT_CODE_TX_INVALID_PAYLOAD
+    }, 'equal nonces even with a valid validator signature');
 
-    t.ok(await validator.validate(
-        {broadcast_transaction_response: {result: NetworkResultCode.RESULT_CODE_OK}},
-        {remotePublicKey},
-        {requestTxData},
-    ));
+    const sameSignature = await signCompletion(wallet, request);
+    sameSignature.tro.vs = request.tro.is;
+    await t.exception(validateProvenOperation(wallet, request, sameSignature), {
+        name: 'V1ProtocolError', resultCode: NetworkResultCode.RESULT_CODE_TX_INVALID_PAYLOAD
+    }, 'equal signatures');
+
+    const selfRequest = await buildTransferPayload(wallet, requester.address, $TNK(1n));
+    const sameAddress = await signCompletion(wallet, selfRequest);
+    await t.exception(validateProvenOperation(wallet, selfRequest, sameAddress), {
+        name: 'V1ProtocolError', resultCode: NetworkResultCode.RESULT_CODE_SELF_VALIDATION_FORBIDDEN
+    }, 'equal addresses even when both signatures are valid');
 });
 
 test('validateDecodedCompletePayloadSchema throws VALIDATOR_RESPONSE_SCHEMA_INVALID when selected validator fails', t => {

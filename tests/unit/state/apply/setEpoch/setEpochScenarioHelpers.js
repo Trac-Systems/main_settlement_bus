@@ -2,7 +2,7 @@
 import b4a from 'b4a';
 import { v7 as uuidv7 } from 'uuid';
 import { setupAdminNetwork } from '../common/commonScenarioHelper.js';
-import { deriveIndexerSequenceState, eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
+import { deriveTxv, eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
 import { applyStateMessageFactory } from '../../../../../src/messages/state/applyStateMessageFactory.js';
 import { consensusMessageFactory } from '../../../../../src/messages/consensus/v1/consensusMessageFactory.js';
 import {
@@ -19,6 +19,7 @@ import { addressToBuffer } from '../../../../../src/core/state/utils/address.js'
 import { EntryType, ConsensusResultCode } from '../../../../../src/utils/constants.js';
 import { uint16ToBuffer, uint32ToBuffer, uint64ToBuffer, uint8ToBuffer, createMessage } from '../../../../../src/utils/buffer.js';
 import { config } from '../../../../helpers/config.js';
+import { keepBareAliveForVdf } from '../../../../helpers/vdf.js';
 
 const isBare = typeof globalThis.Bare !== 'undefined';
 
@@ -69,6 +70,7 @@ export async function computeRealVdfSolution(
  * covered once the EpochCoordinatorService integration/e2e tests exist with real replication.
  */
 export async function setupSetEpochScenario(t) {
+    keepBareAliveForVdf(t);
     const context = await setupAdminNetwork(t, { nodes: 2 });
     await initializeGenesisEpoch(context);
     context.setEpochScenario = { indexerPeers: [context.adminBootstrap] };
@@ -77,7 +79,7 @@ export async function setupSetEpochScenario(t) {
 
 async function initializeGenesisEpoch(context) {
     const adminNode = context.adminBootstrap;
-    const txValidity = await deriveIndexerSequenceState(adminNode.base);
+    const txValidity = await deriveTxv(adminNode.base);
     const configData = encodeVdfConfig({
         difficulty: uint32ToBuffer(VDF_DIFFICULTY),
         discriminantBitSize: uint16ToBuffer(VDF_DISCRIMINANT_SIZE)

@@ -4,6 +4,7 @@ import sinon from 'sinon';
 
 import TransactionPoolService, {
     TransactionPoolAlreadyQueuedError,
+    TransactionPoolExpiredError,
     TransactionPoolFullError,
     TransactionPoolInvalidIncomingDataError,
     TransactionPoolMissingCommitReceiptError,
@@ -12,7 +13,8 @@ import TransactionPoolService, {
 import TransactionCommitService from '../../../../src/core/network/services/TransactionCommitService.js';
 import { safeDecodeApplyOperation } from '../../../../src/codecs/apply/applyOperationCodec.js';
 import { bigIntTo16ByteBuffer, decimalStringToBigInt } from '../../../../src/utils/amountSerialization.js';
-import { BATCH_SIZE } from '../../../../src/utils/constants.js';
+import { mapPendingCommitResolutionError } from '../../../../src/core/network/protocols/validators/v1/handlers/broadcastTransaction/BroadcastTransactionErrorMapper.js';
+import { BATCH_SIZE, NetworkResultCode } from '../../../../src/utils/constants.js';
 import { overrideConfig } from '../../../helpers/config.js';
 import {
     buildTransferPayload,
@@ -384,5 +386,31 @@ test('TransactionPoolService.start does nothing when wallet is disabled', async 
     } finally {
         console.info = originalInfo;
         await service.stop();
+    }
+});
+
+test('TransactionPoolService returns TX_EXPIRED only for entries that expired in the write queue', async t => {
+    const commits = new TransactionCommitService(config);
+    const expiredHash = 'a'.repeat(64);
+    const currentHash = 'b'.repeat(64);
+    const state = createStateFixture();
+    state.appendWithProofOfPublication = async (_batch, hashes, options) => {
+        t.ok(options.checkTxv);
+        t.alike(hashes, [expiredHash, currentHash]);
+        return [{ txHash: expiredHash, expired: true }, { txHash: currentHash, proof: b4a.alloc(32, 1) }];
+    };
+    const pool = new TransactionPoolService(state, 'v-addr', commits, config);
+    try {
+        const expired = commits.registerPendingCommit(expiredHash).catch(error => error);
+        const current = commits.registerPendingCommit(currentHash);
+        pool.addTransaction(expiredHash, b4a.from('old'));
+        pool.addTransaction(currentHash, b4a.from('new'));
+        await pool.worker(() => {});
+        const error = await expired;
+        t.ok(error instanceof TransactionPoolExpiredError);
+        t.is(mapPendingCommitResolutionError(error).resultCode, NetworkResultCode.RESULT_CODE_TX_EXPIRED);
+        t.is((await current).txHash, currentHash);
+    } finally {
+        commits.close();
     }
 });

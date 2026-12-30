@@ -4,10 +4,10 @@ Unit tests under `tests/unit/state/apply` still lack scenarios for these guard l
 
 - `handleApplyInitializeBalanceOperation`: “Invalid requester message.”
 - `handleApplyDisableBalanceInitializationOperation`: “Invalid requester message.”
-- `handleApplyAddAdminOperation`: “Invalid requester message.”, “Something went wrong while updating license index.”, “Something went wrong while updating writers index.”
+- `handleApplyAddAdminOperation`: “Invalid requester message.”, “Something went wrong while updating license index.”
 - `handleApplyAddIndexerOperation`: “Invalid requester message.”
 - `handleApplyRemoveIndexerOperation`: “Invalid requester message.”
-- `handleApplyAddWriterOperation` / `#addWriter`: “Invalid requester message.”, “Invalid validator message.”, “Failed to add writer.”, “Add writer operation ignored.”, “Failed to update node entry with a writer role.”, “Something went wrong while updating writers index.”
+- `handleApplyAddWriterOperation` / `#addWriter`: “Invalid requester message.”, “Invalid validator message.”, “Failed to add writer.”, “Add writer operation ignored.”, “Failed to update node entry with a writer role.”
 - `handleApplyRemoveWriterOperation` / `#removeWriter`: “Invalid requester message.”, “Invalid validator message.”, “Failed to remove writer.”, “Remove writer operation ignored.”, “Failed to decode validator node entry.”
 - `handleApplyBanValidatorOperation`: “Invalid requester message.”
 - `handleApplyBootstrapDeploymentOperation`: “Invalid requester message.”, “Invalid validator message.”

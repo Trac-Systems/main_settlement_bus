@@ -2,7 +2,7 @@ import b4a from 'b4a';
 import { test } from 'brittle';
 import { applyStateMessageFactory } from '../../../../../src/messages/state/applyStateMessageFactory.js';
 import { safeEncodeApplyOperation } from '../../../../../src/codecs/apply/applyOperationCodec.js';
-import { deriveIndexerSequenceState, eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
+import { deriveTxv, eventFlush } from '../../../../helpers/autobaseTestHelpers.js';
 import {
     setupTransferScenario,
     DEFAULT_TRANSFER_AMOUNT,
@@ -42,13 +42,12 @@ export default function transferDoubleSpendAcrossValidatorsScenario() {
         await whitelistAddress(context, secondaryValidator.wallet.address);
         await promotePeerToWriter(t, context, {
             readerPeer: secondaryValidator,
-            validatorPeer: context.adminBootstrap,
-            expectedWriterIndex: 2
+            validatorPeer: context.adminBootstrap
         });
         await context.sync();
 
-        const txValidityA = await deriveIndexerSequenceState(primaryValidator.base);
-        const txValidityB = await deriveIndexerSequenceState(secondaryValidator.base);
+        const txValidityA = await deriveTxv(primaryValidator.base);
+        const txValidityB = await deriveTxv(secondaryValidator.base);
 
         const partialA = await applyStateMessageFactory(senderPeer.wallet, config)
             .buildPartialTransferOperationMessage(
