@@ -49,6 +49,14 @@ function createState({
 } = {}) {
     const verifier = new VDFVerifier();
     return {
+        async getEpochProofProposalContext() {
+            return {
+                currentEpoch: await this.requireCurrentEpoch(),
+                currentEpochHash: await this.requireEpoch(currentEpoch),
+                consensusConfig: await this.requireSignedConsensusConfig(),
+                members: [{ publicKey: testKeyPair1.publicKey }]
+            };
+        },
         verifyProposalVdf: (...args) => verifier.verify(...args),
         requireCurrentEpoch: async () => currentEpoch,
         requireEpoch: async () => currentEpochHash,
@@ -149,7 +157,8 @@ async function assertProtocolError(t, action, resultCode, messageIncludes) {
         error = err;
     }
 
-    t.ok(error instanceof V1ConsensusProtocolError);
+    t.ok(error instanceof V1ConsensusProtocolError, 'expected a consensus protocol error');
+    if (!error) return;
     t.is(error.resultCode, resultCode);
     if (messageIncludes) {
         t.ok(error.message.includes(messageIncludes));
@@ -274,6 +283,25 @@ test('V1EpochProofProposalRequest rejects a config change during asynchronous va
             ConsensusResultCode.CONSENSUS_CONFIG_MISMATCH
         );
         t.is(reads, 2, 'the final signed config check rejects a now-stale proof');
+    }
+});
+
+test('V1EpochProofProposalRequest checks the signed parent and proposer after verifying the proof once', async t => {
+    keepBareAliveForVdf(t);
+    const wallet = await createWallet();
+    const payload = await buildProofProposalPayload(wallet);
+    for (const [update, expectedError] of [
+        [{ currentEpochHash: b4a.alloc(32, 2) }, ConsensusResultCode.PREVIOUS_EPOCH_RECORD_HASH_INVALID],
+        [{ members: [{ publicKey: testKeyPair2.publicKey }] }, ConsensusResultCode.INDEXER_ROLE_INVALID]
+    ]) {
+        const state = createState();
+        const checkpoint = await state.getEpochProofProposalContext();
+        let verifications = 0;
+        state.verifyProposalVdf = async () => { verifications++; return true; };
+        state.getEpochProofProposalContext = async () => ({ ...checkpoint, ...update });
+        const validator = new V1EpochProofProposalRequest(config, state);
+        await assertProtocolError(t, () => validator.validate(payload, { remotePublicKey: wallet.publicKey }), expectedError);
+        t.is(verifications, 1);
     }
 });
 

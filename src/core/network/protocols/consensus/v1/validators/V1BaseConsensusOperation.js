@@ -102,7 +102,11 @@ class V1BaseConsensusOperation {
      * @throws {V1ConsensusProtocolError} When VDF V1 is inactive or the parameters differ.
      */
     async validateProofProposalConfig(proofProposal) {
-        const consensusConfig = await this._state.requireSignedConsensusConfig();
+        this.assertProofProposalConfig(proofProposal, await this._state.requireSignedConsensusConfig());
+    }
+
+    /** Validate parameters already read from a signed checkpoint, without another state read. */
+    assertProofProposalConfig(proofProposal, consensusConfig) {
         if (consensusConfig.schemaVersion !== ConsensusVersion.VDF_V1) {
             throw new V1ConsensusProtocolError(
                 ConsensusResultCode.CONSENSUS_CONFIG_MISMATCH,
