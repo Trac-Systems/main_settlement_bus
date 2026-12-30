@@ -48,6 +48,7 @@ import PartialTransferValidator from "./core/network/protocols/validators/shared
 import { BroadcastError, ValidationError } from "./utils/errors.js";
 import { uint8ToBuffer, uint16ToBuffer, uint32ToBuffer } from "./utils/buffer.js";
 import { ReplicationStallGuard } from "./core/network/services/ReplicationStallGuard.js";
+import { VDF_INTERRUPTED } from "./core/consensus/services/VDFVerifier.js";
 import { hypercoreStallfixLine, hypercoreStallfixStatus } from "./utils/hypercoreStallfix.js";
 
 const WHITELIST_CONFIRMATION_ATTEMPTS = 5;
@@ -59,6 +60,10 @@ export class MainSettlementBus extends ReadyResource {
     #state;
     #config
     #replicationGuard = null;
+    #servicesOpening = null;
+    #reopenRequested = false;
+    #lastInterruptAt = 0;
+    #reopenDelaySeconds = 1;
     #whitelistRunning = false;
 
     /**
@@ -104,24 +109,16 @@ export class MainSettlementBus extends ReadyResource {
     }
 
     async #initialize() {
-        this.#state = new State(this.#store, this.#wallet, this.#config);
-        await this.#state.ready();
-
-        this.#network = new Network(this.#state, this.#store, this.#config, this.#wallet);
-        await this.#network.ready();
-
-        console.log(hypercoreStallfixLine('MSB', this.#state.base.core));
-        this.#replicationGuard = new ReplicationStallGuard(this.#state.base, () => this.#network?.swarm ?? null, {
-            timeout: this.#config.replicationStallTimeout,
-            refresh: () => this.#network?.swarm?.status?.(this.#config.channel)?.refresh?.()
-        });
-        this.#replicationGuard.start();
+        this.#servicesOpening = this.#startServices();
+        await this.#servicesOpening;
+        if (this.closing) return;
 
         if (this.#wallet) {
             this.#printWalletInfo();
         }
 
         const adminEntry = await this.#state.getAdminEntry();
+        if (this.closing) return;
         await this.#setUpRoleAutomatically(adminEntry);
 
         console.log(`isIndexer: ${this.#state.isIndexer()}`);
@@ -134,14 +131,87 @@ export class MainSettlementBus extends ReadyResource {
         }
     }
 
+    async #openServices() {
+        this.#state = new State(this.#store, this.#wallet, this.#config);
+        this.#state.base.on?.('interrupt', this.#onInterrupt);
+        await this.#state.ready();
+        if (this.closing || this.#reopenRequested) return;
+        this.#network = new Network(this.#state, this.#store, this.#config, this.#wallet);
+        await this.#network.ready();
+        if (this.closing || this.#reopenRequested) return;
+
+        console.log(hypercoreStallfixLine('MSB', this.#state.base.core));
+        this.#replicationGuard = new ReplicationStallGuard(this.#state.base, () => this.#network?.swarm ?? null, {
+            timeout: this.#config.replicationStallTimeout,
+            refresh: () => this.#network?.swarm?.status?.(this.#config.channel)?.refresh?.()
+        });
+        this.#replicationGuard.start();
+    }
+
+    #onInterrupt = reason => {
+        if (reason !== VDF_INTERRUPTED || this.closing) return;
+        this.#reopenRequested = true;
+        if (!this.opening || this.#servicesOpening) return;
+        this.#servicesOpening = this.opening.then(() => this.#startServices()).catch(error => {
+            console.error('Unable to reopen MSB after VDF interruption', error);
+            this.close().catch(closeError => console.error('MSB shutdown failed', closeError));
+        });
+    };
+
+    // An interrupted Autobase cannot be resumed. Recreate its dependent services
+    // together, replay the stored feed and never resubmit a local transaction.
+    async #startServices() {
+        try {
+            if (!this.#reopenRequested) await this.#openServices();
+            while (this.#reopenRequested && !this.closing) {
+                this.#reopenRequested = false;
+                // Back off across repeated interruptions, including ones triggered by replay.
+                const now = Date.now();
+                this.#reopenDelaySeconds = now - this.#lastInterruptAt < 60_000
+                    ? Math.min(30, this.#reopenDelaySeconds * 2) : 1;
+                this.#lastInterruptAt = now;
+                console.error(`VDF verification interrupted apply. Reopening MSB in ${this.#reopenDelaySeconds}s.`);
+                await this.#closeResources();
+                for (let i = 0; i < this.#reopenDelaySeconds && !this.closing; i++) await sleep(1000);
+                if (this.closing) return;
+                this.#store = new Corestore(this.#config.storesFullPath);
+                this.#network = null;
+                await this.#openServices();
+            }
+        } finally {
+            this.#servicesOpening = null;
+        }
+    }
+
+    close() {
+        if (this.closing) return this.closing;
+        const closing = super.close();
+        // ready-resource waits for initial startup before _close(), which in turn
+        // waits for recovery. Cancel now so neither wait depends on a stalled verifier.
+        if (this.#store && (!this.opened || this.#servicesOpening)) {
+            this.#state?.closeVdfVerifiers?.().catch(error => {
+                console.error('Failed to cancel VDF verification during shutdown', error);
+            });
+        }
+        return closing;
+    }
+
     async _close() {
         console.log("Closing everything gracefully... This may take a moment.");
+        await this.#servicesOpening;
         await this.#closeResources();
     }
 
     async #closeResources() {
+        if (!this.#store) return;
         this.#replicationGuard?.stop();
+        this.#state?.base?.off?.('interrupt', this.#onInterrupt);
         let failure;
+        try {
+            await this.#state?.closeVdfVerifiers?.();
+        } catch (error) {
+            failure = error;
+        }
         // Release the store even if an earlier component fails to close.
         for (const resource of [this.#network, this.#state, this.#store]) {
             if (!resource) continue;
@@ -152,6 +222,7 @@ export class MainSettlementBus extends ReadyResource {
                 failure ??= error;
             }
         }
+        this.#store = null;
         if (failure) throw failure;
     }
 

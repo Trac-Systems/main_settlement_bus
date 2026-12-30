@@ -3,7 +3,6 @@ import { V1ConsensusProtocolError } from "../V1ConsensusProtocolError.js";
 import { ConsensusResultCode } from "../../../../../../utils/constants.js";
 import { uint16ToBuffer } from "../../../../../../utils/buffer.js";
 import b4a from "b4a";
-import { verifyWesolowski } from '@tracsystems/trac-vdf';
 
 class V1EpochProofProposalRequest extends V1BaseConsensusOperation {
 
@@ -13,7 +12,8 @@ class V1EpochProofProposalRequest extends V1BaseConsensusOperation {
      * @param {Config} config Application configuration used by base validation
      * and network identity checks.
      * @param {State} state Ledger state. It must expose `requireCurrentEpoch()`,
-     * `requireEpoch(epoch)`, `requireSignedConsensusConfig()`, and `isIndexerAddress(address)`.
+     * `requireEpoch(epoch)`, `requireSignedConsensusConfig()`, `verifyProposalVdf()`,
+     * `isIndexerAddress(address)`, `isIndexer()`, and `getEpochProofProposalContext()`.
      * @throws {Error} When consensus schemas cannot be initialized from the configuration.
      */
     constructor(config, state) {
@@ -49,8 +49,20 @@ class V1EpochProofProposalRequest extends V1BaseConsensusOperation {
             await this.validatePreviousEpochRecordHash(payload.proof_proposal, currentEpoch);
             await this.validateProofProposalVdfProof(payload.proof_proposal);
 
-            // The signed config may have changed during VDF verification.
-            await this.validateProofProposalConfig(payload.proof_proposal);
+            // Recheck the live role and use one signed checkpoint for all remaining reads.
+            await this.validateAddressIsIndexer(connection.remotePublicKey);
+            const context = await this._state.getEpochProofProposalContext();
+            this.assertProofProposalConfig(payload.proof_proposal, context.consensusConfig);
+            this.validateIncomingEpoch(payload.proof_proposal, context.currentEpoch);
+            this.#assertPreviousEpochRecordHash(payload.proof_proposal, context.currentEpoch, context.currentEpochHash);
+            const proposer = b4a.toString(connection.remotePublicKey, 'hex');
+            if (!context.members.some(member => member.publicKey === proposer)) {
+                throw new V1ConsensusProtocolError(
+                    ConsensusResultCode.INDEXER_ROLE_INVALID,
+                    'Proposer is not an indexer at the signed checkpoint.'
+                );
+            }
+            this.validateLocalNodeIsIndexer();
             return true;
         });
     }
@@ -70,24 +82,17 @@ class V1EpochProofProposalRequest extends V1BaseConsensusOperation {
         const difficulty = proofProposal.difficulty.readUInt32BE(0);
         const discriminantBitSize = proofProposal.discriminant_bit_size.readUInt16BE(0);
 
-        let verified = false;
-        try {
-            verified = await verifyWesolowski(
-                challengeData,
-                difficulty,
-                proofProposal.proof,
-                discriminantBitSize
-            );
-        } catch {
-            verified = false;
-        }
-
-        if (!verified) {
+        // validateAsProtocolError maps local verification failures to UNEXPECTED_ERROR.
+        const verified = await this._state.verifyProposalVdf(
+            challengeData, difficulty, proofProposal.proof, discriminantBitSize
+        );
+        if (verified === false) {
             throw new V1ConsensusProtocolError(
                 ConsensusResultCode.VDF_PROOF_INVALID,
                 'VDF proof is invalid.'
             );
         }
+        if (verified !== true) throw new Error('Missing VDF verification result');
     }
 
     /**
@@ -138,6 +143,10 @@ class V1EpochProofProposalRequest extends V1BaseConsensusOperation {
      */
     async validatePreviousEpochRecordHash(proofProposal, currentEpoch) {
         const currentEpochHash = await this._state.requireEpoch(currentEpoch);
+        this.#assertPreviousEpochRecordHash(proofProposal, currentEpoch, currentEpochHash);
+    }
+
+    #assertPreviousEpochRecordHash(proofProposal, currentEpoch, currentEpochHash) {
         const epochHashInProofProposal = proofProposal.previous_epoch_record_hash;
         if (!b4a.equals(currentEpochHash, epochHashInProofProposal)) {
             throw new V1ConsensusProtocolError(
@@ -145,7 +154,6 @@ class V1EpochProofProposalRequest extends V1BaseConsensusOperation {
                 `Previous epoch record hash mismatch for epoch ${currentEpoch}: expected ${currentEpochHash.toString('hex')}, got ${epochHashInProofProposal.toString('hex')}`
             );
         }
-
     }
 }
 

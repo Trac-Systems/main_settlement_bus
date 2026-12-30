@@ -3,6 +3,7 @@ import b4a from 'b4a';
 import {WalletProvider} from 'trac-wallet';
 import tracCryptoApi from 'trac-crypto-api';
 import {solveWesolowski} from '@tracsystems/trac-vdf';
+import {VDFVerifier} from '../../../../../../src/core/consensus/services/VDFVerifier.js';
 
 import ConsensusMessageBuilder from '../../../../../../src/messages/consensus/v1/ConsensusMessageBuilder.js';
 import V1EpochProofProposalRequest from '../../../../../../src/core/network/protocols/consensus/v1/validators/V1EpochProofProposalRequest.js';
@@ -46,7 +47,17 @@ function createState({
     isIndexer = true,
     localIsIndexer = true
 } = {}) {
+    const verifier = new VDFVerifier();
     return {
+        async getEpochProofProposalContext() {
+            return {
+                currentEpoch: await this.requireCurrentEpoch(),
+                currentEpochHash: await this.requireEpoch(currentEpoch),
+                consensusConfig: await this.requireSignedConsensusConfig(),
+                members: [{ publicKey: testKeyPair1.publicKey }]
+            };
+        },
+        verifyProposalVdf: (...args) => verifier.verify(...args),
         requireCurrentEpoch: async () => currentEpoch,
         requireEpoch: async () => currentEpochHash,
         requireSignedConsensusConfig: async () => ({
@@ -146,7 +157,8 @@ async function assertProtocolError(t, action, resultCode, messageIncludes) {
         error = err;
     }
 
-    t.ok(error instanceof V1ConsensusProtocolError);
+    t.ok(error instanceof V1ConsensusProtocolError, 'expected a consensus protocol error');
+    if (!error) return;
     t.is(error.resultCode, resultCode);
     if (messageIncludes) {
         t.ok(error.message.includes(messageIncludes));
@@ -187,7 +199,7 @@ test('V1EpochProofProposalRequest validates proof proposal signature', async t =
     );
     await validator.validate(payload, {remotePublicKey: wallet.publicKey});
 
-    t.is(currentEpochReads, 1);
+    t.is(currentEpochReads, 2, 'rejects a stale epoch after waiting for the verifier');
     t.is(vdfParamsReads, 2, 'checks signed config before and after asynchronous validation');
     t.pass();
 });
@@ -274,6 +286,25 @@ test('V1EpochProofProposalRequest rejects a config change during asynchronous va
     }
 });
 
+test('V1EpochProofProposalRequest checks the signed parent and proposer after verifying the proof once', async t => {
+    keepBareAliveForVdf(t);
+    const wallet = await createWallet();
+    const payload = await buildProofProposalPayload(wallet);
+    for (const [update, expectedError] of [
+        [{ currentEpochHash: b4a.alloc(32, 2) }, ConsensusResultCode.PREVIOUS_EPOCH_RECORD_HASH_INVALID],
+        [{ members: [{ publicKey: testKeyPair2.publicKey }] }, ConsensusResultCode.INDEXER_ROLE_INVALID]
+    ]) {
+        const state = createState();
+        const checkpoint = await state.getEpochProofProposalContext();
+        let verifications = 0;
+        state.verifyProposalVdf = async () => { verifications++; return true; };
+        state.getEpochProofProposalContext = async () => ({ ...checkpoint, ...update });
+        const validator = new V1EpochProofProposalRequest(config, state);
+        await assertProtocolError(t, () => validator.validate(payload, { remotePublicKey: wallet.publicKey }), expectedError);
+        t.is(verifications, 1);
+    }
+});
+
 test('V1EpochProofProposalRequest builds challenge data from the six proposal fields', async t => {
     const wallet = await createWallet();
     const validator = new V1EpochProofProposalRequest(config, createState());
@@ -340,17 +371,70 @@ test('V1EpochProofProposalRequest rejects invalid VDF proof', async t => {
     );
 });
 
+test('V1EpochProofProposalRequest checks the signed epoch again after verification', async t => {
+    const wallet = await createWallet();
+    const payload = await buildProofProposalPayload(wallet);
+    const state = createState();
+    state.verifyProposalVdf = async () => {
+        state.requireCurrentEpoch = async () => 1n;
+        return true;
+    };
+    const validator = new V1EpochProofProposalRequest(config, state);
+    await assertProtocolError(t, () => validator.validate(payload, {remotePublicKey: wallet.publicKey}),
+        ConsensusResultCode.EPOCH_INVALID);
+});
+
+test('V1EpochProofProposalRequest checks both indexer roles again after verification', async t => {
+    keepBareAliveForVdf(t);
+    const wallet = await createWallet();
+    const payload = await buildProofProposalPayload(wallet);
+    for (const role of ['isIndexerAddress', 'isIndexer']) {
+        const state = createState();
+        state.verifyProposalVdf = async () => {
+            state[role] = () => false;
+            return true;
+        };
+        const validator = new V1EpochProofProposalRequest(config, state);
+        await assertProtocolError(t, () => validator.validate(payload, {remotePublicKey: wallet.publicKey}),
+            ConsensusResultCode.INDEXER_ROLE_INVALID);
+    }
+});
+
+test('V1EpochProofProposalRequest can verify the same proposal after a local verifier failure', async t => {
+    keepBareAliveForVdf(t);
+    const wallet = await createWallet();
+    const payload = await buildProofProposalPayload(wallet);
+    const state = createState();
+    const verify = state.verifyProposalVdf;
+    const validator = new V1EpochProofProposalRequest(config, state);
+    const validate = () => validator.validate(payload, {remotePublicKey: wallet.publicKey});
+    state.verifyProposalVdf = async () => { throw new Error('VDF verification queue full'); };
+    await assertProtocolError(t, validate, ConsensusResultCode.UNEXPECTED_ERROR);
+    state.verifyProposalVdf = verify;
+    t.is(await validate(), true, 'the validator can approve the same proposal without a restart');
+});
+
+test('V1EpochProofProposalRequest treats a missing verifier result as a local error', async t => {
+    const wallet = await createWallet();
+    const payload = await buildProofProposalPayload(wallet);
+    const state = createState();
+    const validator = new V1EpochProofProposalRequest(config, state);
+    for (const result of [null, undefined, 'true', 'false', 0]) {
+        state.verifyProposalVdf = async () => result;
+        await assertProtocolError(t, () => validator.validate(payload, {remotePublicKey: wallet.publicKey}),
+            ConsensusResultCode.UNEXPECTED_ERROR);
+    }
+});
+
 if (typeof globalThis.Bare === 'undefined') {
     test('V1EpochProofProposalRequest accepts a valid proposal for the same epoch after a WASM trap (#1029)', async t => {
-        const {default: esmock} = await import('esmock');
         const {vdf, wasm} = await loadIsolatedVdf();
-        const {default: Validator} = await esmock.strict(
-            '../../../../../../src/core/network/protocols/consensus/v1/validators/V1EpochProofProposalRequest.js',
-            {'@tracsystems/trac-vdf': vdf}
-        );
         const wallet = await createWallet();
         const payload = await buildProofProposalPayload(wallet);
-        const validator = new Validator(config, createState());
+        const validator = new V1EpochProofProposalRequest(config, {
+            ...createState(),
+            verifyProposalVdf: vdf.verifyWesolowski,
+        });
         const validate = () => validator.validate(payload, {remotePublicKey: wallet.publicKey});
 
         t.is(await validate(), true, 'the signed proposal is valid before the trap');
@@ -359,7 +443,7 @@ if (typeof globalThis.Bare === 'undefined') {
         failed._vdf_verify_wesolowski = () => {
             throw new globalThis.WebAssembly.RuntimeError('simulated verifier trap');
         };
-        await assertProtocolError(t, validate, ConsensusResultCode.VDF_PROOF_INVALID);
+        await assertProtocolError(t, validate, ConsensusResultCode.UNEXPECTED_ERROR);
         t.is(await validate(), true, 'the same validator accepts the proof without a restart');
         t.not(wasm.current, failed, 'the failed WASM instance was replaced');
     });

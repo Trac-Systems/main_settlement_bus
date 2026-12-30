@@ -1,4 +1,5 @@
 import test from '../../../helpers/registerTest.js';
+import { keepBareAliveForVdf } from '../../../helpers/vdf.js';
 import sinon from 'sinon';
 import { VDFService } from '../../../../src/core/consensus/services/VDFService.js';
 
@@ -179,6 +180,7 @@ if (isBare) {
 
     for (const bits of [2048, 4096]) {
         test(`[bare] sparse discriminant progress returns a valid ${bits}-bit proof`, { timeout: 120000 }, async t => {
+            keepBareAliveForVdf(t);
             const { verifyWesolowski } = await import('@tracsystems/trac-vdf');
             const service = new VDFBare();
             t.teardown(() => service.close(), { force: true });

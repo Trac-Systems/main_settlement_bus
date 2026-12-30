@@ -26,7 +26,7 @@ import remote from 'hypercore/lib/fully-remote-proof.js';
 import { decodeVersionedConsensusConfig } from '../../../utils/consensusConfig.js';
 import { readSignedEvents } from '../readSignedEvents.js';
 import {
-    readEpochAppenderSelectionContext, readEpochAppendOutcome, withSignedEpochView
+    readEpochAppenderSelectionContext, readEpochAppendOutcome, readEpochProofProposalContext, withSignedEpochView
 } from '../../consensus/epochAppenderSelection/epochAppenderSelectionLedgerReader.js';
 import _ from 'lodash';
 
@@ -1118,6 +1118,11 @@ export const stateApi = baseState => class extends baseState {
             throw new Error('Consensus config is not initialized.');
         }
         return consensusConfig;
+    }
+
+    /** Read the signed parent, indexers and VDF parameters together after proof verification. */
+    getEpochProofProposalContext() {
+        return readEpochProofProposalContext(this._base, this._config);
     }
 
     /**

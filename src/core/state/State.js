@@ -9,6 +9,7 @@ import StateValidationSchema from './validators/StateValidationSchema.js';
 import PQueue from 'p-queue';
 import { StateEventQueue } from './StateEventQueue.js';
 import { ConfirmationWatch } from './ConfirmationWatch.js';
+import { VDFVerifier } from '../consensus/services/VDFVerifier.js';
 import { stateApi } from './api/StateApi.js';
 import { sharedApply } from './contracts/SharedApply.js';
 import { applyDispatcher } from './contracts/ApplyDispatcher.js';
@@ -76,6 +77,9 @@ class State extends StateBase {
     _config
     _wallet
     _stateValidationSchema;
+    // Apply can run during replay before the network (or the local solver) starts.
+    _vdfVerifier = new VDFVerifier();
+    #proposalVerifier = new VDFVerifier();
     _activeWriterCountCache = new Map();
     _stateEventQueue = new StateEventQueue();
     _viewUpdateListener = () => {
@@ -133,6 +137,14 @@ class State extends StateBase {
         return this._hardforkManager.wrapApply(this._apply.bind(this));
     }
 
+    verifyProposalVdf(challenge, difficulty, proof, bits) {
+        return this.#proposalVerifier.verify(challenge, difficulty, proof, bits);
+    }
+
+    closeVdfVerifiers() {
+        return Promise.all([this._vdfVerifier.close(), this.#proposalVerifier.close()]);
+    }
+
     async _open() {
         console.log("State initialization...")
         await this._base.ready();
@@ -158,6 +170,7 @@ class State extends StateBase {
     async _close() {
         console.log("State: closing gracefully...");
         this._confirmationWatch?.stop();
+        await this.closeVdfVerifiers();
 
         this._base.off('update', this._viewUpdateListener);
         this._base.off(EventType.FAST_FORWARD, this._fastForwardListener);

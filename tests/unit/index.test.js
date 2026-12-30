@@ -11,6 +11,7 @@ import { applyStateMessageFactory } from '../../src/messages/state/applyStateMes
 import { $TNK } from '../../src/core/state/utils/balance.js';
 import ValidatorMessageOrchestrator from '../../src/core/network/services/ValidatorMessageOrchestrator.js';
 import { ValidationError } from '../../src/utils/errors.js';
+import { VDF_INTERRUPTED } from '../../src/core/consensus/services/VDFVerifier.js';
 import {
     encodeConsensusConfig,
     safeDecodeApplyOperation
@@ -24,7 +25,7 @@ import { errorMessageIncludes } from '../helpers/regexHelper.js';
 
 const isBareRuntime = typeof globalThis.Bare !== 'undefined';
 
-async function loadMainSettlementBus({ files = {}, stateOverrides = {} } = {}) {
+async function loadMainSettlementBus({ files = {}, stateOverrides = {}, sleep = sinon.stub().resolves() } = {}) {
     const { default: esmock } = await import('esmock');
     let stateInstance = null;
     let networkInstance = null;
@@ -89,7 +90,7 @@ async function loadMainSettlementBus({ files = {}, stateOverrides = {} } = {}) {
             verifyWalletPath: sinon.stub().resolves(),
         },
         '../../src/utils/helpers.js': {
-            sleep: sinon.stub().resolves(),
+            sleep,
             isHexString: (value) => /^[0-9a-fA-F]+$/.test(value),
         },
     });
@@ -326,6 +327,158 @@ if (isBareRuntime) {
         t.ok(loaded.state.close.calledOnce);
         t.ok(loaded.store.close.calledOnce);
         t.ok(log.calledOnce);
+    });
+
+    test('MainSettlementBus waits for VDF recovery during replay before opening the network', async t => {
+        let interrupted;
+        const loaded = await loadMainSettlementBus({
+            stateOverrides: {
+                async ready() {
+                    if (interrupted) return;
+                    interrupted = this;
+                    this.base.emit('interrupt', VDF_INTERRUPTED);
+                }
+            }
+        });
+        const msb = new loaded.MainSettlementBus(buildConfig());
+        t.teardown(() => msb.close());
+        await msb.ready();
+        t.ok(interrupted.close.calledOnce);
+        t.absent(interrupted.getAdminEntry.called, 'no role setup against interrupted state');
+        t.not(msb.state, interrupted);
+        t.ok(msb.state.getAdminEntry.calledOnce);
+        t.ok(msb.network.ready.calledOnce);
+        t.absent(msb.state.append.called, 'no operation resubmitted');
+    });
+
+    test('MainSettlementBus caps the delay for repeated VDF interruptions and resets it after a quiet minute', async t => {
+        const interrupted = [];
+        const delays = [];
+        let time = Date.now();
+        let seconds = 0;
+        const loaded = await loadMainSettlementBus({
+            async sleep(ms) {
+                time += ms;
+                if (ms === 1000) seconds++;
+            },
+            stateOverrides: {
+                async ready() {
+                    if (interrupted.length) delays.push(seconds);
+                    seconds = 0;
+                    if (interrupted.length === 8) return;
+                    if (interrupted.length === 7) time += 60_000;
+                    interrupted.push(this);
+                    this.base.emit('interrupt', VDF_INTERRUPTED);
+                }
+            }
+        });
+        const now = sinon.stub(Date, 'now').callsFake(() => time);
+        t.teardown(() => now.restore(), { force: true });
+        const msb = new loaded.MainSettlementBus(buildConfig());
+        t.teardown(() => msb.close());
+        await msb.ready();
+        t.alike(delays, [1, 2, 4, 8, 16, 30, 30, 1]);
+        t.ok(interrupted.every(state => state.close.calledOnce && !state.base.listenerCount('interrupt')));
+        t.ok(interrupted.every(state => !state.append.called && !state.getAdminEntry.called));
+        t.ok(msb.network.ready.calledOnce);
+        t.ok(msb.state.getAdminEntry.calledOnce);
+    });
+
+    test('MainSettlementBus stops a pending VDF recovery when closed during backoff', async t => {
+        const sleeping = Promise.withResolvers();
+        const resume = Promise.withResolvers();
+        const loaded = await loadMainSettlementBus({
+            async sleep(ms) {
+                if (ms !== 1000) return;
+                sleeping.resolve();
+                await resume.promise;
+            }
+        });
+        const msb = new loaded.MainSettlementBus(buildConfig());
+        await msb.ready();
+        const { state, network, store } = loaded;
+        state.base.emit('interrupt', VDF_INTERRUPTED);
+        await sleeping.promise;
+        const closing = msb.close();
+        resume.resolve();
+        await closing;
+        t.ok(state.close.calledOnce && network.close.calledOnce && store.close.calledOnce);
+        t.is(loaded.store, store, 'no replacement store is opened during shutdown');
+        t.is(msb.state, state);
+    });
+
+    test('MainSettlementBus closes both stores when the replacement state fails to open', async t => {
+        const failure = new Error('Replay failed to open storage');
+        const ready = sinon.stub().resolves();
+        ready.onSecondCall().rejects(failure);
+        const loaded = await loadMainSettlementBus({ stateOverrides: { ready } });
+        const log = sinon.stub(console, 'error');
+        t.teardown(() => log.restore());
+        const msb = new loaded.MainSettlementBus(buildConfig());
+        await msb.ready();
+        const { state, network, store } = loaded;
+        const closed = new Promise(resolve => msb.once('close', resolve));
+        state.base.emit('interrupt', VDF_INTERRUPTED);
+        await closed;
+        t.ok(log.calledWith('Unable to reopen MSB after VDF interruption', failure));
+        t.ok(state.close.calledOnce && network.close.calledOnce && store.close.calledOnce);
+        t.not(loaded.store, store);
+        t.ok(loaded.state.close.calledOnce && loaded.store.close.calledOnce);
+        t.is(loaded.state.base.listenerCount('interrupt'), 0);
+        t.is(loaded.network, network, 'no network starts for a failed state');
+    });
+
+    for (const phase of ['initial', 'replacement']) {
+        test(`MSB cancels pending verification during ${phase} startup before waiting for readiness`, async t => {
+            const entered = Promise.withResolvers();
+            const gate = Promise.withResolvers();
+            let starts = 0;
+            const loaded = await loadMainSettlementBus({
+                stateOverrides: {
+                    async ready() {
+                        starts++;
+                        if (phase === 'replacement' && starts === 1) return;
+                        this.closeVdfVerifiers = sinon.stub().callsFake(async () => { gate.resolve(); });
+                        entered.resolve(this);
+                        await gate.promise;
+                    }
+                }
+            });
+            const msb = new loaded.MainSettlementBus(buildConfig());
+            const opening = msb.ready();
+            if (phase === 'replacement') {
+                await opening;
+                msb.state.base.emit('interrupt', VDF_INTERRUPTED);
+            }
+            const pending = await entered.promise;
+            const previousNetwork = loaded.network;
+            const closing = msb.close();
+            t.is(msb.close(), closing, 'repeated close shares the same shutdown');
+            await new Promise(resolve => setImmediate(resolve));
+            const cancelledBeforeReady = pending.closeVdfVerifiers.called;
+            gate.resolve(); // keep a regression from hanging the suite
+            await Promise.all([opening, closing]);
+            t.ok(cancelledBeforeReady, 'verification was cancelled without waiting for ready()');
+            t.is(loaded.network, previousNetwork, 'shutdown prevents a new network from starting');
+            t.absent(pending.getAdminEntry.called, 'no role setup starts during shutdown');
+            t.ok(pending.close.calledOnce && loaded.store.close.calledOnce);
+            t.is(pending.base.listenerCount('interrupt'), 0);
+        });
+    }
+
+    test('MainSettlementBus ignores unrelated interrupts and gives shutdown priority over recovery', async t => {
+        const loaded = await loadMainSettlementBus();
+        const msb = new loaded.MainSettlementBus(buildConfig());
+        await msb.ready();
+        const { state, network, store } = loaded;
+        state.base.emit('interrupt', 'unrelated');
+        await new Promise(resolve => setImmediate(resolve));
+        t.absent(state.close.called);
+        state.base.emit('interrupt', VDF_INTERRUPTED);
+        await msb.close();
+        t.is(msb.state, state);
+        t.ok(state.close.calledOnce && network.close.calledOnce && store.close.calledOnce);
+        t.is(state.base.listenerCount('interrupt'), 0);
     });
 
     test('MainSettlementBus logs local autobase role status', async t => {

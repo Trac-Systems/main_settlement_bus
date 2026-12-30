@@ -1,5 +1,5 @@
 /**
- * Reads signed Autobase data for appender selection. The application view and writer clock come from
+ * Reads signed Autobase data for proof approvals and appender selection. The application view and writer clock come from
  * the same checkpoint. This allows the selector to check whether an operation was processed even when
  * it did not change the application view.
  */
@@ -8,6 +8,7 @@ import b4a from 'b4a';
 import tracCryptoApi from 'trac-crypto-api';
 import { EntryType } from '../../../utils/constants.js';
 import { toHex } from '../../../utils/buffer.js';
+import { decodeVersionedConsensusConfig } from '../../../utils/consensusConfig.js';
 import { bufferToAddress } from '../../state/utils/address.js';
 import { EpochAppendOutcome } from './epochAppenderSelectionState.js';
 import {
@@ -62,6 +63,30 @@ export async function withSignedEpochView(autobase, readSignedCheckpoint) {
 }
 
 /**
+ * Reads the data needed to approve a proof from one signed system checkpoint.
+ * If signing advanced during the read, take one fresher snapshot. Both snapshots
+ * are internally consistent even while unrelated transactions keep arriving.
+ *
+ * @param {object} autobase Ready local Autobase instance.
+ * @param {object} config Application configuration with the address prefix.
+ * @returns {Promise<{currentEpoch: bigint, currentEpochHash: Buffer,
+ *   members: import('./epochAppenderSelectionState.js').EpochAppenderSelectionMember[],
+ *   consensusConfig: import('../../../utils/consensusConfig.js').ConsensusConfig}>}
+ */
+export async function readEpochProofProposalContext(autobase, config) {
+    const read = () => withSignedEpochView(autobase, async ({ system, view }) => {
+        const { currentEpoch, parentEpochEntry } = await readSignedParentEpoch(view);
+        const members = await readSignedIndexerMembership(system, view, config.addressPrefix);
+        const consensusConfig = decodeVersionedConsensusConfig(await readEncodedConsensusConfig(view));
+        return { currentEpoch, currentEpochHash: parentEpochEntry.value, members, consensusConfig };
+    });
+    const signedLength = autobase.signedLength;
+    const context = await read();
+    if (autobase.signedLength !== signedLength) return read();
+    return context;
+}
+
+/**
  * Reads the epoch, consensus config and indexers from the same signed checkpoint. A membership change
  * invalidates the previous election. A lost connection does not.
  *
@@ -86,7 +111,8 @@ export async function readEpochAppenderSelectionContext(autobase, config) {
             members,
         ]));
         const membershipContext = toHex(await tracCryptoApi.hash.blake3(membershipData));
-        const configHash = await readConsensusConfigHash(signedApplicationView);
+        const encodedConfig = await readEncodedConsensusConfig(signedApplicationView);
+        const configHash = toHex(await tracCryptoApi.hash.blake3(encodedConfig));
         return {
             networkId: config.networkId,
             bootstrap,
@@ -231,12 +257,12 @@ async function readSignedIndexerMembership(signedSystemView, signedApplicationVi
 }
 
 /**
- * Reads the consensus config selected by the signed view and returns its hash.
+ * Reads the consensus config selected by the signed view.
  *
  * @param {object} signedApplicationView Application checkout at the signed checkpoint.
- * @returns {Promise<string>} BLAKE3 hash encoded as hex.
+ * @returns {Promise<Buffer>} Encoded consensus config.
  */
-async function readConsensusConfigHash(signedApplicationView) {
+async function readEncodedConsensusConfig(signedApplicationView) {
     const configPointer = await signedApplicationView.get(EntryType.CONSENSUS_CONFIG_CURRENT, { ...SIGNED_READ_OPTIONS });
     if (!configPointer) {
         throw new EpochAppenderSelectionError(EpochAppenderSelectionErrorCode.CONFIG_MISSING, 'Signed consensus configuration is missing');
@@ -246,7 +272,7 @@ async function readConsensusConfigHash(signedApplicationView) {
     if (!consensusConfigEntry) {
         throw new EpochAppenderSelectionError(EpochAppenderSelectionErrorCode.CONFIG_MISSING, 'Signed consensus configuration is missing');
     }
-    return toHex(await tracCryptoApi.hash.blake3(consensusConfigEntry.value));
+    return consensusConfigEntry.value;
 }
 
 /**
