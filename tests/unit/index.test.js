@@ -11,6 +11,7 @@ import { applyStateMessageFactory } from '../../src/messages/state/applyStateMes
 import { $TNK } from '../../src/core/state/utils/balance.js';
 import ValidatorMessageOrchestrator from '../../src/core/network/services/ValidatorMessageOrchestrator.js';
 import { ValidationError } from '../../src/utils/errors.js';
+import { VDF_INTERRUPTED } from '../../src/core/consensus/services/VDFVerifier.js';
 import {
     encodeConsensusConfig,
     safeDecodeApplyOperation
@@ -326,6 +327,43 @@ if (isBareRuntime) {
         t.ok(loaded.state.close.calledOnce);
         t.ok(loaded.store.close.calledOnce);
         t.ok(log.calledOnce);
+    });
+
+    test('MainSettlementBus waits for VDF recovery during replay before opening the network', async t => {
+        let interrupted;
+        const loaded = await loadMainSettlementBus({
+            stateOverrides: {
+                async ready() {
+                    if (interrupted) return;
+                    interrupted = this;
+                    this.base.emit('interrupt', VDF_INTERRUPTED);
+                }
+            }
+        });
+        const msb = new loaded.MainSettlementBus(buildConfig());
+        t.teardown(() => msb.close());
+        await msb.ready();
+        t.ok(interrupted.close.calledOnce);
+        t.absent(interrupted.getAdminEntry.called, 'no role setup against interrupted state');
+        t.not(msb.state, interrupted);
+        t.ok(msb.state.getAdminEntry.calledOnce);
+        t.ok(msb.network.ready.calledOnce);
+        t.absent(msb.state.append.called, 'no operation resubmitted');
+    });
+
+    test('MainSettlementBus ignores unrelated interrupts and gives shutdown priority over recovery', async t => {
+        const loaded = await loadMainSettlementBus();
+        const msb = new loaded.MainSettlementBus(buildConfig());
+        await msb.ready();
+        const { state, network, store } = loaded;
+        state.base.emit('interrupt', 'unrelated');
+        await new Promise(resolve => setImmediate(resolve));
+        t.absent(state.close.called);
+        state.base.emit('interrupt', VDF_INTERRUPTED);
+        await msb.close();
+        t.is(msb.state, state);
+        t.ok(state.close.calledOnce && network.close.calledOnce && store.close.calledOnce);
+        t.is(state.base.listenerCount('interrupt'), 0);
     });
 
     test('MainSettlementBus logs local autobase role status', async t => {
