@@ -20,6 +20,7 @@
     "src/"
   ],
   "scripts": {
+    "preinstall": "node ci-warm.cjs",
     "start": "NODE_OPTIONS='--max-old-space-size=4096' node scripts/pear-runner.js",
     "profile": "node --inspect=127.0.0.1:9229 --max-old-space-size=4096 msb.mjs",
     "rpc": "NODE_OPTIONS='--max-old-space-size=4096' node scripts/pear-runner.js --rpc --host ${npm_config_host} --port ${npm_config_port}",
